@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Datasets (14+ GB) and generated files: never push these
+data/
+checkpoints/
+reports/
+*.pt
+*.pth
+*.parquet
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

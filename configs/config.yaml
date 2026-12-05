@@ -1,0 +1,32 @@
+# ---- Data: point these at where you extracted each dataset (leave "" to skip) ----
+data:
+  # Filled by `python -m src.download_data`  ->  <source>/<split>/<real|fake|generator>/
+  cifake: "data/raw/cifake"            # CIFAKE (full, 120k, 32x32)
+  genimage: "data/raw/genimage"        # Tiny-GenImage (35k, 8 generators)
+  artifact: "data/raw/artifact"        # ArtiFact subset (100k)
+  kaggle: "data/raw/kaggle"            # Kaggle "AI vs Human generated" (80k)
+  own_test: "data/raw/own_test"        # YOUR images: own_test/{real,midjourney,dalle,stable_diffusion,...}/
+  manifest: "data/manifest.csv"
+  val_percent: 5                       # used where a dataset has no val split
+  # Sampling weight per source (balances huge GenImage vs small datasets; CIFAKE is 32x32 so weighted low)
+  source_weights: {cifake: 0.3, genimage: 1.0, artifact: 1.0, kaggle: 1.0}
+
+# ---- Model ----
+model:
+  backbone: "vit_base_patch16_clip_224.openai"   # or "efficientnet_b3" / "convnext_small"
+  pretrained: true
+  dropout: 0.2
+
+# ---- Training (tuned for an 8 GB GPU) ----
+train:
+  image_size: 224
+  batch_size: 32
+  epochs: 8
+  lr_backbone: 1.0e-5
+  lr_heads: 1.0e-3
+  weight_decay: 0.05
+  gen_loss_weight: 0.5        # weight of the "which generator" loss vs the real/fake loss
+  robust_aug_prob: 0.7        # chance of JPEG / resize / blur corruption per training image
+  num_workers: 4
+  steps_per_epoch: 4000       # sampled steps per epoch (dataset is too big to sweep fully)
+  checkpoint: "checkpoints/best.pt"
