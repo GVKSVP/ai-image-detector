@@ -1,4 +1,5 @@
 """Robustness corruptions: the model trains on these so it survives compression and resizing."""
+import hashlib
 import io
 import random
 
@@ -10,6 +11,54 @@ def jpeg(img: Image.Image, quality: int) -> Image.Image:
     img.save(buf, format="JPEG", quality=quality)
     buf.seek(0)
     return Image.open(buf).convert("RGB")
+
+
+# Standard IJG luminance quantization table (quality 50), used to estimate JPEG quality.
+_STD_LUMA = [16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55,
+             14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62,
+             18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
+             49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99]
+
+
+def jpeg_quality(path) -> int | None:
+    """Estimate the quality (1-100) a JPEG file was saved with, from its luminance table.
+    Returns None for non-JPEG files."""
+    try:
+        with Image.open(path) as im:
+            q = getattr(im, "quantization", None)
+            if not q:
+                return None
+            t = q[0]  # luminance table (natural order is fine: we average all 64 ratios)
+    except Exception:
+        return None
+    scale = sum(t[i] * 100.0 / _STD_LUMA[i] for i in range(64)) / 64
+    quality = 100 - scale / 2 if scale <= 100 else 5000 / scale
+    return int(min(100, max(1, round(quality))))
+
+
+class MatchJpeg:
+    """JPEG-compresses lossless (PNG) images at a quality drawn from the real photos' qualities.
+
+    Why: in GenImage every real photo is a JPEG and every AI image is a PNG, so without this
+    the model can learn "JPEG traces = real" instead of what AI images look like.
+    Training draws a random quality; validation/test uses a fixed one per file (repeatable).
+    """
+
+    LOSSLESS = {".png", ".bmp"}
+
+    def __init__(self, qualities, deterministic=False):
+        self.qualities = list(qualities)
+        self.deterministic = deterministic
+
+    def applies_to(self, path: str) -> bool:
+        return bool(self.qualities) and path[path.rfind("."):].lower() in self.LOSSLESS
+
+    def __call__(self, img: Image.Image, path: str) -> Image.Image:
+        if self.deterministic:
+            q = self.qualities[int(hashlib.md5(path.encode()).hexdigest(), 16) % len(self.qualities)]
+        else:
+            q = random.choice(self.qualities)
+        return jpeg(img, q)
 
 
 def rescale(img: Image.Image, factor: float) -> Image.Image:

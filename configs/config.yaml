@@ -27,6 +27,8 @@ train:
   weight_decay: 0.05
   gen_loss_weight: 0.5        # weight of the "which generator" loss vs the real/fake loss
   robust_aug_prob: 0.7        # chance of JPEG / resize / blur corruption per training image
+  match_png_jpeg: true        # JPEG-compress PNG fakes like the real photos (GenImage: real=JPEG, fake=PNG shortcut)
   num_workers: 4
   steps_per_epoch: 4000       # sampled steps per epoch (dataset is too big to sweep fully)
   checkpoint: "checkpoints/best.pt"
+  last_checkpoint: "checkpoints/last.pt"   # full state saved every epoch, used by --resume

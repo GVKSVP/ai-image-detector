@@ -20,7 +20,9 @@ import pyarrow.parquet as pq
 from huggingface_hub import HfApi, hf_hub_download
 
 RAW = Path("data/raw")
-TMP = Path("data/_tmp")
+# Where parquet shards are downloaded before extraction. Override with DOWNLOAD_TMP if a
+# previous run left a stuck process holding a lock in the default folder.
+TMP = Path(os.environ.get("DOWNLOAD_TMP", "data/_tmp"))
 
 # name -> (repo, shard prefixes to fetch, split rename, function(row) -> folder name)
 DATASETS = {
