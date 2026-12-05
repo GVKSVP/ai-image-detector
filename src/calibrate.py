@@ -1,0 +1,332 @@
+"""Confidence calibration: make "93% AI" mean 93%, and learn when to say "Uncertain" / "unknown generator".
+
+python -m src.calibrate [cfg] [ckpt] [--per-source 2000] [--device cuda|cpu] [--workers 4]
+                        [--out PATH] [--cache PATH] [--refit] [--split val|test] [--sources a,b]
+
+Fit mode (--split val, default): runs the model on up to N val images per source, fits
+  * Tb  binary temperature   p_ai = sigmoid(logit / Tb)
+  * Tg  generator temperature probs = softmax(logits / Tg)
+  * uncertain_band [lo, hi]  calibrated p_ai inside it -> "Uncertain"
+  * unknown_generator_below u  top AI-class probability (renormalized over the 7 AI classes) below it
+                               -> "unknown generator"
+and writes <ckpt>.calib.json (or --out).
+Eval mode (--split test --sources openfake_test,openfake_reddit): reads that JSON, never changes it, and
+reports calibrated metrics + how often attributions of unseen generators fall below u.
+
+Logits are cached in an .npz, so --refit (no model, no images) re-fits instantly.
+
+Images go through exactly what the app does (open_rgb + eval transforms, no MatchJpeg). About half get
+one fixed corruption from TEST_CONDITIONS (picked by a hash of the path), because people upload
+recompressed / resized images and the confidence must hold for those too.
+"""
+import argparse
+import hashlib
+import json
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import yaml
+from scipy.optimize import minimize_scalar
+from sklearn.metrics import roc_auc_score
+from torch.utils.data import DataLoader, Dataset
+
+from src.augment import TEST_CONDITIONS
+from src.data import build_transforms, open_rgb
+from src.labels import IGNORE
+from src.model import load_detector
+
+CORRUPTED_SHARE = 0.5      # share of images that get a corruption
+MAX_BAND_COVERAGE = 0.06   # the "Uncertain" band may cover at most this share of images
+BAND_ACC_BELOW = 0.80      # ...and only counts while accuracy inside the band stays below this
+KEEP_CORRECT = 0.95        # u keeps this share of correctly attributed images above it
+THRESHOLD = 0.5
+
+
+def _hash01(path: str, salt: str) -> float:
+    return int(hashlib.md5((salt + path).encode()).hexdigest()[:8], 16) / 0xFFFFFFFF
+
+
+def condition_for(path: str) -> str:
+    """Deterministic: 'clean' for half the files, else one of the other fixed conditions."""
+    if _hash01(path, "c") >= CORRUPTED_SHARE:
+        return "clean"
+    others = [c for c in TEST_CONDITIONS if c != "clean"]
+    return others[int(_hash01(path, "k") * len(others)) % len(others)]
+
+
+class CondDataset(Dataset):
+    def __init__(self, df, tf):
+        self.paths, self.conds, self.tf = list(df.path), list(df.condition), tf
+
+    def __len__(self):
+        return len(self.paths)
+
+    def __getitem__(self, i):
+        try:
+            img = TEST_CONDITIONS[self.conds[i]](open_rgb(self.paths[i]))
+            return self.tf(img), True
+        except Exception as e:  # unreadable file: flagged and dropped later
+            print(f"WARNING: unreadable image skipped: {self.paths[i]} ({type(e).__name__})", flush=True)
+            return torch.zeros(3, 224, 224), False
+
+
+@torch.no_grad()
+def collect(model, df, tf, device, workers):
+    dl = DataLoader(CondDataset(df, tf), batch_size=32, num_workers=workers)
+    lb, lg, ok = [], [], []
+    for n, (x, good) in enumerate(dl):
+        with torch.autocast("cuda", dtype=torch.float16, enabled=device == "cuda"):
+            b, g = model(x.to(device))
+        lb.append(b.float().cpu()); lg.append(g.float().cpu()); ok.append(good)
+        if n % 20 == 0:
+            print(f"  {min((n + 1) * 32, len(df))}/{len(df)}", flush=True)
+    return torch.cat(lb).numpy(), torch.cat(lg).numpy(), torch.cat(ok).numpy()
+
+
+# ---------- metrics ----------
+def sigmoid(z):
+    return 1 / (1 + np.exp(-z))
+
+
+def softmax(z):
+    z = z - z.max(1, keepdims=True)
+    e = np.exp(z)
+    return e / e.sum(1, keepdims=True)
+
+
+def nll_binary(p, y):
+    p = np.clip(p, 1e-7, 1 - 1e-7)
+    return float(-(y * np.log(p) + (1 - y) * np.log(1 - p)).mean())
+
+
+def ece(conf, correct, bins=15):
+    """Expected calibration error on the confidence of the predicted class."""
+    edges = np.linspace(0.5, 1, bins + 1)
+    idx = np.clip(np.digitize(conf, edges) - 1, 0, bins - 1)
+    return float(sum((idx == b).mean() * abs(conf[idx == b].mean() - correct[idx == b].mean())
+                     for b in range(bins) if (idx == b).any()))
+
+
+def binary_metrics(p, y):
+    if len(y) == 0:
+        return {}
+    pred = p >= THRESHOLD
+    conf = np.where(pred, p, 1 - p)
+    return {"n": int(len(y)), "nll": nll_binary(p, y), "brier": float(((p - y) ** 2).mean()),
+            "ece": ece(conf, pred == y), "acc": float((pred == y).mean()),
+            "auc": float(roc_auc_score(y, p)) if len(set(y)) == 2 else None}
+
+
+def fit_temperature(nll_of_t):
+    r = minimize_scalar(lambda lt: nll_of_t(np.exp(lt)), bounds=(-3, 3), method="bounded")
+    return float(np.exp(r.x))
+
+
+def ai_attribution(logits, tg):
+    """Probabilities over the 7 AI classes (class 0 = real removed), renormalized."""
+    p = softmax(logits / tg)[:, 1:]
+    p = p / p.sum(1, keepdims=True)
+    return p.argmax(1) + 1, p.max(1)
+
+
+def reliability(p, y, bins=10):
+    edges = np.linspace(0, 1, bins + 1)
+    idx = np.clip(np.digitize(p, edges) - 1, 0, bins - 1)
+    return [{"bin": f"{edges[b]:.1f}-{edges[b + 1]:.1f}", "n": int((idx == b).sum()),
+             "mean_p": float(p[idx == b].mean()), "frac_ai": float(y[idx == b].mean())}
+            for b in range(bins) if (idx == b).any()]
+
+
+def youden_threshold(p, y):
+    if len(set(y)) < 2:
+        return None
+    from sklearn.metrics import roc_curve
+    fpr, tpr, thr = roc_curve(y, p)
+    return float(thr[np.argmax(tpr - fpr)])
+
+
+def choose_band(p, y):
+    """Widest symmetric band around THRESHOLD that covers <= MAX_BAND_COVERAGE of images while the
+    accuracy inside it is < BAND_ACC_BELOW (it is the zone where the model is close to a coin flip)."""
+    best = (0.0, 0.0, None)
+    for w in np.arange(0.01, 0.5, 0.01):
+        inside = (p >= THRESHOLD - w) & (p <= THRESHOLD + w)
+        cov = inside.mean()
+        if cov > MAX_BAND_COVERAGE:
+            break
+        acc = float(((p[inside] >= THRESHOLD) == y[inside]).mean()) if inside.any() else None
+        if acc is not None and acc < BAND_ACC_BELOW:
+            best = (float(w), float(cov), acc)
+    w, cov, acc = best
+    return [round(THRESHOLD - w, 4), round(THRESHOLD + w, 4)], {"coverage": cov, "accuracy_inside": acc}
+
+
+def choose_unknown(logits, y_bin, gen, tg):
+    m = (y_bin == 1) & (gen != IGNORE) & (gen > 0)
+    pred, top = ai_attribution(logits[m], tg)
+    right = pred == gen[m]
+    if right.sum() == 0:
+        return 0.0, {}
+    u = float(np.quantile(top[right], 1 - KEEP_CORRECT))
+    wrong = ~right
+    return u, {"n_attributed": int(m.sum()), "attribution_acc": float(right.mean()),
+               "correct_kept": float((top[right] >= u).mean()),
+               "wrong_caught": float((top[wrong] < u).mean()) if wrong.any() else None,
+               "n_wrong": int(wrong.sum())}
+
+
+# ---------- main ----------
+def load_or_collect(args, cfg, ckpt, split, sources, cache):
+    if args.refit:
+        if not cache.exists():
+            raise SystemExit(f"--refit needs the cache {cache}")
+        print("loading cached logits", cache)
+        return dict(np.load(cache, allow_pickle=False))
+    df = pd.read_csv(cfg["data"]["manifest"])
+    df = df[df.split == split]
+    if sources:
+        df = df[df.source.isin(sources)]
+    df = pd.concat(g.sample(min(len(g), args.per_source), random_state=0) for _, g in df.groupby("source"))
+    df = df.assign(condition=df.path.map(condition_for)).reset_index(drop=True)
+    print("images per source:", df.source.value_counts().to_dict(), "| conditions:",
+          df.condition.value_counts().to_dict(), flush=True)
+    model, ck = load_detector(ckpt, args.device)
+    tf = build_transforms(ck["image_size"], ck["mean"], ck["std"], train=False)
+    torch.set_num_threads(4 if args.device == "cpu" else 1)
+    lb, lg, ok = collect(model.eval(), df, tf, args.device, args.workers)
+    df, lb, lg = df[ok].reset_index(drop=True), lb[ok], lg[ok]
+    data = {"logit": lb, "gen_logits": lg, "binary": df.binary.values, "generator": df.generator.values,
+            "source": df.source.values.astype(str), "condition": df.condition.values.astype(str),
+            "path": df.path.values.astype(str)}
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(cache, **data)
+    return data
+
+
+def summarize(d, tb, tg, band=None, u=None, label=""):
+    """Print + return before/after metrics overall and per source."""
+    out = {}
+    for name, mask in [("overall", np.ones(len(d["binary"]), bool))] + \
+            [(s, d["source"] == s) for s in sorted(set(d["source"]))]:
+        y, z = d["binary"][mask].astype(float), d["logit"][mask]
+        out[name] = {"before": binary_metrics(sigmoid(z), y), "after": binary_metrics(sigmoid(z / tb), y)}
+        b, a = out[name]["before"], out[name]["after"]
+        print(f"{label}{name:16s} n={b['n']:5d} acc {a['acc']:.3f} auc {a['auc'] if a['auc'] is None else round(a['auc'], 3)} | "
+              f"NLL {b['nll']:.3f}->{a['nll']:.3f}  Brier {b['brier']:.3f}->{a['brier']:.3f}  ECE {b['ece']:.3f}->{a['ece']:.3f}")
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cfg", nargs="?", default="configs/config.yaml")
+    ap.add_argument("ckpt", nargs="?")
+    ap.add_argument("--per-source", type=int, default=2000)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--out")
+    ap.add_argument("--cache")
+    ap.add_argument("--refit", action="store_true", help="use cached logits, skip the model")
+    ap.add_argument("--split", default="val", choices=["val", "test"])
+    ap.add_argument("--sources")
+    args = ap.parse_args()
+
+    cfg = yaml.safe_load(open(args.cfg))
+    ckpt = args.ckpt or cfg["train"]["checkpoint"]
+    out_path = Path(args.out) if args.out else Path(ckpt).with_suffix(".calib.json")
+    cache = Path(args.cache) if args.cache else Path(ckpt).with_suffix(f".{args.split}_logits.npz")
+    sources = args.sources.split(",") if args.sources else None
+    d = load_or_collect(args, cfg, ckpt, args.split, sources, cache)
+    y, z, gl, gen = d["binary"].astype(float), d["logit"], d["gen_logits"], d["generator"]
+
+    if args.split == "test":
+        evaluate_only(d, out_path)
+        return
+
+    # ----- fit -----
+    tb = fit_temperature(lambda t: nll_binary(sigmoid(z / t), y))
+    gm = (y == 1) & (gen != IGNORE)  # AI images with a known generator (8-way softmax)
+    gt = gen[gm]
+    tg = fit_temperature(lambda t: float(-np.log(np.clip(softmax(gl[gm] / t)[np.arange(gm.sum()), gt], 1e-7, 1)).mean()))
+    print(f"Tb = {tb:.3f}   Tg = {tg:.3f}   (1.0 = already calibrated; >1 = model was overconfident)")
+
+    p = sigmoid(z / tb)
+    band, band_stats = choose_band(p, y)
+    u, u_stats = choose_unknown(gl, y, gen, tg)
+    print(f"uncertain_band {band}: covers {band_stats['coverage']:.1%} of val, accuracy inside "
+          f"{band_stats['accuracy_inside']}")
+    print(f"unknown_generator_below u = {u:.3f}: {u_stats}")
+    gen_before = _gen_nll(gl, gt, gm, 1.0), _gen_nll(gl, gt, gm, tg)
+    print(f"generator NLL (known-gen AI images): {gen_before[0]:.3f} -> {gen_before[1]:.3f}")
+    print("\nPer-source results (before -> after):")
+    metrics = summarize(d, tb, tg)
+    print("\nReliability (calibrated p_ai):")
+    rel = reliability(p, y)
+    for r in rel:
+        print(f"  p {r['bin']}  n={r['n']:5d}  mean_p={r['mean_p']:.3f}  actual_ai={r['frac_ai']:.3f}")
+    print("\nBest threshold per source (Youden J), information only:")
+    thr = {s: youden_threshold(p[d['source'] == s], y[d['source'] == s]) for s in sorted(set(d["source"]))}
+    for s, t in thr.items():
+        print(f"  {s:16s} {t if t is None else round(t, 3)}")
+    off = {s: t for s, t in thr.items() if t is not None and abs(t - THRESHOLD) > 0.15}
+    print("threshold kept at 0.5" + (f"; sources far from it: {off} (dataset format/size bias, not the model's fault)" if off else ""))
+
+    ck = torch.load(ckpt, map_location="cpu", weights_only=False)
+    cond_auc = {c: binary_metrics(p[d["condition"] == c], y[d["condition"] == c]) for c in sorted(set(d["condition"]))}
+    result = {"version": 1, "checkpoint_epoch": ck.get("epoch"), "checkpoint_val_auc": ck["val"]["auc"],
+              "binary_temperature": tb, "generator_temperature": tg, "threshold": THRESHOLD,
+              "uncertain_band": band, "unknown_generator_below": u,
+              "fitted_on": {"n": int(len(y)), "per_source": {s: int((d["source"] == s).sum()) for s in sorted(set(d["source"]))},
+                            "n_generator_known": int(gm.sum()), "corrupted_share": float((d["condition"] != "clean").mean())},
+              "metrics": {"binary": metrics, "band": band_stats, "unknown": u_stats,
+                          "generator_nll_before_after": list(gen_before), "reliability": rel,
+                          "youden_threshold_per_source": thr, "per_condition_after": cond_auc},
+              "created": datetime.now().isoformat(timespec="seconds")}
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2))
+    print("wrote", out_path)
+
+
+def _gen_nll(gl, gt, gm, t):
+    return float(-np.log(np.clip(softmax(gl[gm] / t)[np.arange(gm.sum()), gt], 1e-7, 1)).mean())
+
+
+def evaluate_only(d, json_path):
+    """Test sources: apply the saved calibration without changing it."""
+    c = json.loads(Path(json_path).read_text())
+    tb, tg, (lo, hi), u = c["binary_temperature"], c["generator_temperature"], c["uncertain_band"], c["unknown_generator_below"]
+    print(f"using {json_path}: Tb={tb:.3f} Tg={tg:.3f} band=[{lo},{hi}] u={u:.3f} (file not modified)\n")
+    summarize(d, tb, tg)
+    y, p = d["binary"].astype(float), sigmoid(d["logit"] / tb)
+    pred, top = ai_attribution(d["gen_logits"], tg)
+    print("\nPer source: uncertain share | AI images: share with attribution < u ('unknown'), "
+          "known-label attribution accuracy | real images flagged AI")
+    for s in sorted(set(d["source"])):
+        ms = d["source"] == s
+        ai, real = ms & (y == 1), ms & (y == 0)
+        unc = ((p[ms] >= lo) & (p[ms] <= hi)).mean()
+        line = f"  {s:16s} uncertain {unc:.1%}"
+        if ai.any():
+            line += f" | unknown {np.mean(top[ai] < u):.1%}"
+            k = ai & (d["generator"] != IGNORE) & (d["generator"] > 0)
+            if k.any():
+                r = pred[k] == d["generator"][k]
+                line += f" | attribution acc {r.mean():.1%} (wrong ones caught as unknown: " \
+                        f"{np.mean(top[k][~r] < u) if (~r).any() else float('nan'):.1%}, right ones lost: {np.mean(top[k][r] < u) if r.any() else float('nan'):.1%})"
+        if real.any():
+            line += f" | real flagged AI {np.mean(p[real] >= THRESHOLD):.1%}"
+        print(line)
+    folders = pd.Series([Path(x).parent.name for x in d["path"]])
+    t = pd.DataFrame({"folder": folders, "ai": y == 1, "unknown": top < u, "top": top, "p": p})
+    t = t[t.ai]
+    if len(t):
+        print("\nAI folders (generators): n, share flagged AI, share 'unknown generator', mean top prob")
+        g = t.groupby("folder").agg(n=("ai", "size"), flagged=("p", lambda v: (v >= THRESHOLD).mean()),
+                                    unknown=("unknown", "mean"), top=("top", "mean"))
+        print(g.to_string(float_format=lambda v: f"{v:.2f}"))
+
+
+if __name__ == "__main__":
+    main()

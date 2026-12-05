@@ -8,10 +8,11 @@ from src.labels import GENERATORS, GENERATORS_V1
 
 class Detector(nn.Module):
     def __init__(self, backbone="vit_base_patch16_clip_224.openai", pretrained=True, dropout=0.2,
-                 num_generators=len(GENERATORS)):
+                 num_generators=len(GENERATORS), drop_path=0.0):
         super().__init__()
         self.backbone_name = backbone
-        self.backbone = timm.create_model(backbone, pretrained=pretrained, num_classes=0)
+        # drop_path: stochastic depth (randomly skips residual blocks while training; no effect at inference)
+        self.backbone = timm.create_model(backbone, pretrained=pretrained, num_classes=0, drop_path_rate=drop_path)
         d = self.backbone.num_features
         self.binary_head = nn.Sequential(nn.Dropout(dropout), nn.Linear(d, 1))
         self.gen_head = nn.Sequential(nn.Dropout(dropout), nn.Linear(d, num_generators))

@@ -9,6 +9,7 @@ numpy
 pillow
 pandas
 scikit-learn
+scipy                # src/calibrate.py: temperature fit
 pyyaml
 tqdm
 fastapi

@@ -284,6 +284,7 @@ def fetch(name: str, from_end=False, avoid_log=None):
     tmp_dir = TMP / (f"{name}_from_end" if from_end else name)  # never shared between processes
     siblings = HfApi().dataset_info(repo, files_metadata=True).siblings
     sha = {s.rfilename: lfs_sha256(s) for s in siblings}
+    nbytes = {s.rfilename: s.size or 0 for s in siblings}
     files = sorted(f for f in sha if f.endswith(".parquet") and f.startswith(prefixes))
     if opt:
         files = opt[0](files) if callable(opt[0]) else pick_evenly(files, opt[0])
@@ -303,6 +304,12 @@ def fetch(name: str, from_end=False, avoid_log=None):
         # a shard, so after claiming, wait and look again in case it started this one just before us.
         if avoid_log and other_current(avoid_log, name) == f:
             continue
+        # disk guard: the shard and its extracted images both exist until the shard is deleted, plus a margin
+        need, free = 2 * nbytes.get(f, 0) + 10e9, shutil.disk_usage(out).free
+        if free < need:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise SystemExit(f"[{name}] STOPPED before {f}: {free / 1e9:.1f} GB free on disk, "
+                             f"{need / 1e9:.1f} GB needed. Free some space and run again (finished shards are kept).")
         if not claim(marker):
             continue
         if avoid_log:

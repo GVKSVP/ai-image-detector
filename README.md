@@ -6,7 +6,7 @@ Give it an image and it tells you:
 - **Which generator** probably made it (8 classes, table below).
 - **Why**, in three ways: a **Grad-CAM** heatmap of the regions that drove the AI score, the image's **frequency (FFT) spectrum** (AI images often show grid or star patterns there), and a **metadata check** (camera EXIF, software tag, AI-tool hints in EXIF or PNG text, C2PA Content Credentials marker).
 
-It is trained to keep working on images that were **JPEG-compressed, resized or blurred**, as happens on social media.
+It is trained to keep working on images that were **JPEG- or WebP-compressed, resized, blurred, sharpened or noisy**, as happens on social media.
 
 | Generator class | Covers |
 |---|---|
@@ -17,7 +17,7 @@ It is trained to keep working on images that were **JPEG-compressed, resized or 
 | `gan` | GANs (e.g. BigGAN) |
 | `other_diffusion` | everything else: ADM, GLIDE, VQDM, Ideogram, Recraft, HiDream, Qwen-Image, Seedream, Grok, video models, ... |
 | `google` | Imagen and Nano Banana (Gemini) |
-| `flux` | FLUX.1, FLUX1.1 Pro, FLUX.2 and fine-tunes |
+| `flux` | FLUX.1, FLUX1.1 Pro, FLUX.2 and fine-tunes, plus Flux-based models such as Chroma and Mystic |
 
 **Stack:** Python 3.13 · PyTorch · timm (CLIP ViT-B/16) · OpenCV · pytorch-grad-cam · FastAPI · Streamlit
 
@@ -57,7 +57,7 @@ Without dataset names, `python -m src.download_data` downloads all of them (abou
 
 How the downloader works:
 - Each image's bytes are saved exactly as stored, never re-encoded, so compression traces are kept. Files go to `data/raw/<name>/<split>/<folder>/<shard>_<n>.<ext>`, where `<folder>` is `real`, `real_<source>`, `fake` or the generator's name.
-- **Resumable:** a finished parquet shard gets a marker in `data/raw/<name>/.done/`. After an interruption, rerun the same command and it carries on. A shard left half-done by a stopped process is extracted again under the same file names, so nothing is duplicated.
+- **Resumable:** a finished parquet shard gets a marker in `data/raw/<name>/.done/`. After an interruption, rerun the same command and it carries on. A shard left half-done by a stopped process is extracted again under the same file names, so nothing is duplicated. Before each shard, the downloader checks that the disk has room for the shard plus its extracted images plus 10 GB. If not, it stops with a clear message instead of failing halfway through.
 - Each shard is fetched with `DOWNLOAD_PARTS` (default 8) parallel connections and checked against its SHA-256 from the Hub. If that fails, the downloader falls back to a plain Hugging Face download. Shards are stored in `data/_tmp/` (change it with `DOWNLOAD_TMP`) and deleted after extraction.
 - Several processes can fill the same dataset at once, because each one claims a shard before starting it. `--from-end` makes a second process start from the end of the list.
 - OpenFake shards are picked evenly over the sorted shard list, which is deterministic. The shards are shuffled, so a subset is a fair mix of real photos and generators.
@@ -89,7 +89,7 @@ Training runs in two stages. Stage 1 uses the four classic datasets. Stage 2 sta
 python -m src.build_manifest configs/stage1.yaml    # -> data/manifest_stage1.csv
 python -m src.train configs/stage1.yaml             # -> checkpoints/best.pt, checkpoints/last.pt
 
-# Stage 2: all datasets including OpenFake (6 epochs), starting from the stage-1 model
+# Stage 2: all datasets including OpenFake (8 epochs), starting from the stage-1 model
 python -m src.build_manifest                        # -> data/manifest.csv
 python -m src.train configs/config.yaml --init-from checkpoints/best.pt   # -> checkpoints/v2/best.pt, checkpoints/v2/last.pt
 
@@ -98,6 +98,7 @@ python -m src.train configs/config.yaml --resume
 ```
 
 - `build_manifest` scans the dataset folders listed in the config into one CSV (`path, binary, generator, source, split`). It prints counts per source and split, and writes a folder → class table, `generator_mapping.csv`, next to the CSV.
+- It also removes **exact duplicate files** (identical bytes, within or across datasets). The copy kept is the one in test, else val, else train, so no training image is also a test image; if copies disagree on real vs AI, all are dropped. On the data here it dropped 1,554 copies (1,336 of them CIFAKE) and found no copies with conflicting labels. Folders named `tiny-random-*` (random-weight test models in OpenFake that output pure noise) are skipped.
 - `--init-from` starts a new run (fresh optimizer and learning-rate schedule) from a trained model. If that checkpoint has fewer generator classes, the generator head grows and the new classes start fresh. The first stage-1 model had 6 classes, with `dalle` where `openai` is now and no `google` or `flux`.
 - `--resume` loads the config's `last_checkpoint`: model, optimizer, LR schedule and fp16 scaler, saved after every epoch. If that file is missing, it starts from the best checkpoint's weights, fast-forwards the LR schedule and warms up again for 200 steps.
 - The best checkpoint is the one with the highest validation AUC + 0.5 × generator accuracy.
@@ -109,13 +110,14 @@ python -m src.train configs/config.yaml --resume
 python -m src.pipeline
 ```
 
-1. Waits while any `src.train` or `src.download_data` process is running.
-2. Finishes the `openfake`, `openfake_more`, `openfake_test` and `openfake_reddit` downloads (up to 3 tries).
-3. Rebuilds `data/manifest.csv` and checks the OpenFake labels against the folder names.
-4. Trains stage 2: `--resume` if `checkpoints/v2/last.pt` exists, otherwise `--init-from checkpoints/best.pt`.
-5. Evaluates the result into `reports/`.
+1. Exits at once if another pipeline is running, because two would both train. Otherwise it waits while any `src.train`, `src.download_data`, `src.build_manifest`, `src.evaluate` or `src.calibrate` process is running. If the process list can't be read, it counts as "still running".
+2. Finishes the `openfake`, `openfake_more`, `openfake_test` and `openfake_reddit` downloads (up to 3 tries). If they still can't finish, for example because there is no network or no disk space, it logs a warning and trains on the data that is on disk.
+3. Rebuilds `data/manifest.csv` and checks the OpenFake labels against the folder names (`real_*` or `real` = real photos).
+4. Trains stage 2: `--resume` if `checkpoints/v2/last.pt` exists, otherwise `--init-from checkpoints/best.pt`. After a crash it tries again up to 3 times, each time resuming from the last finished epoch.
+5. Evaluates the result into `reports/` (one retry).
+6. Calibrates the confidence of the final model (next section) and reports how the calibration holds on the test sets. A failure here is only a warning: the app also works without calibration.
 
-Every step is resumable, so after a restart you just run it again. Logs: `reports/pipeline.log`, `reports/download_pipeline.log`, `reports/train_v2.log` (progress bar in `train_v2.err.log`) and `reports/eval_v2.log`.
+Every step is resumable, so after a restart you just run it again. Logs: `reports/pipeline.log`, `reports/download_pipeline.log`, `reports/train_v2.log` (progress bar in `train_v2.err.log`), `reports/eval_v2.log` and `reports/calibrate_v2.log`.
 
 ## 4. Evaluate
 
@@ -129,9 +131,25 @@ The evaluation uses every `test` row of the config's manifest: CIFAKE and ArtiFa
 
 | File | Contents |
 |---|---|
-| `robustness.csv` | accuracy, AUC and generator accuracy for each test source × condition: clean, JPEG q90 / q70 / q50, downscale ×0.5 / ×0.25 and back, blur radius 1.0, downscale ×0.5 + JPEG q70 |
+| `robustness.csv` | accuracy, AUC, generator accuracy and balanced generator accuracy for each test source × condition: clean, JPEG q90 / q70 / q50, WebP q75, downscale ×0.5 / ×0.25 and back, blur radius 1.0, downscale ×0.5 + JPEG q70 |
 | `per_generator.csv` | clean images: share flagged as AI for each source folder, i.e. each generator or real-photo source (want ~1 for AI, ~0 for real) |
 | `generator_confusion.csv` | generator confusion matrix (rows = true class) on clean test images whose generator is known |
+
+### Calibrate the confidence
+
+A raw network score of 0.93 doesn't mean "right 93% of the time". `src/calibrate.py` fixes that and decides when the honest answer is "Uncertain" or "unknown generator":
+
+```bash
+python -m src.calibrate configs/config.yaml checkpoints/v2/best.pt              # fit on val -> checkpoints/v2/best.calib.json (~2 min on a GPU)
+python -m src.calibrate configs/config.yaml checkpoints/v2/best.pt --split test --sources openfake_test,openfake_reddit   # report only
+python -m src.calibrate configs/config.yaml checkpoints/v2/best.pt --refit      # refit from the cached scores, no model needed
+```
+
+- It scores up to 2,000 val images per source as the app sees them (no MatchJpeg). Half of them get a fixed JPEG / WebP / resize / blur corruption, because uploads are often recompressed.
+- **Temperature scaling** for both heads (`p = sigmoid(logit / T)`), fitted by minimum log-loss. It reports log-loss, Brier score, ECE and a reliability table, before and after, per source.
+- **"Uncertain" band** around 0.5: the widest band that holds at most 6% of val images while accuracy inside it stays below 80%, i.e. where the model is close to a coin flip.
+- **"Unknown generator"** cutoff: if the best AI family (renormalized over the 7 AI classes) is below a cutoff that keeps 95% of correct attributions, the generator is reported as unknown instead of a wrong family name.
+- The JSON stores the checkpoint's epoch and val AUC. The app uses it only for that exact checkpoint.
 
 ## 5. Run the app
 
@@ -155,13 +173,24 @@ streamlit run app/streamlit_app.py    # UI:  http://localhost:8501
 
 - **Model:** CLIP ViT-B/16 (`vit_base_patch16_clip_224.openai` from timm), fine-tuned end to end, with two linear heads: real vs AI (one logit) and generator (softmax over the classes).
 - **Training:** AdamW (learning rate 1e-5 for the backbone and 1e-3 for the heads, weight decay 0.05), a 500-step warm-up followed by cosine decay, fp16 mixed precision, gradient clipping at 1.0. Loss = BCE (real vs AI) + 0.5 × cross-entropy (generator, label smoothing 0.05). Batch 32, with 4,000 sampled steps per epoch. Training fits in an 8 GB GPU (about 4 GB used). A stage-1 epoch takes about 15 min on an RTX 5060 Laptop GPU.
+- **Stage-2 recipe additions** (all optional config keys, off unless set, so `configs/stage1.yaml` behaves as before):
+  - `model.drop_path: 0.1`: stochastic depth, which randomly skips residual blocks while training as regularization.
+  - `train.ema_decay: 0.999`: keeps an exponential moving average of the weights. Every epoch, the raw and EMA weights are validated in one pass, and the better one can become `best.pt` (the checkpoint records which).
+  - `train.no_decay_norm_bias: true`: no weight decay on biases, norm layers, the position embedding and the class token.
+  - `train.gen_class_balance: 0.5`: the generator loss weighs each class by (1 / its share of the sampled batches)^0.5, capped at 10×, so rare generators such as Imagen or DALL·E count more.
+- **Model selection:** each epoch scores real/fake AUC + 0.5 × balanced generator accuracy (the mean recall over classes) on the validation set, at most 5,000 images per source. The log also prints accuracy and AUC per source.
 
 ### Data-quality measures
 
 - **No file-format shortcut (`MatchJpeg`).** In GenImage every real photo is a JPEG and every AI image is a PNG. In OpenFake most real photos are JPEG and most AI images are PNG or WebP. A model could learn "JPEG traces = real" instead of what AI images look like. So during training, PNG, WebP and BMP images from those sources are JPEG-compressed at a quality drawn from the same source's real photos, estimated from their quantization tables. Training draws a random quality per sample; validation uses a fixed one per file. The switch is `train.match_png_jpeg`.
-- **Robustness augmentation.** With probability 0.7 (`train.robust_aug_prob`), a training image gets 1–3 of: JPEG at quality 30–95, downscaling to 25–90 % and back, Gaussian blur with radius 0.1–1.5. Then it gets a random resized crop to 224 px and a horizontal flip.
+- **Robustness augmentation.** With probability 0.7 (`train.robust_aug_prob`), a training image is degraded the way sharing and re-saving do it, in two steps:
+  1. Any of these, in random order: downscaling to 25–90 % and back (chance 0.6), Gaussian blur with radius 0.1–1.5 (0.4), Gaussian noise with σ 1–5 (0.2), unsharp-mask sharpening (0.15).
+  2. Usually (0.85, or always if step 1 chose nothing) a lossy re-save: JPEG at quality 30–95 (75 %) or WebP at quality 40–95 (25 %).
+
+  Then the image gets a random resized crop to 224 px and a horizontal flip. The augmentation code is in `src/augment.py`.
 - **Balanced sampling.** Each source gets a fixed share of the batches (`data.source_weights`): CIFAKE 0.3 because its images are 32×32 px, OpenFake 2.0 for its modern generators, and 1.0 for the rest. Within each source, real and AI images are balanced.
-- **Fast decoding of huge photos.** JPEGs whose short side is at least 2048 px are decoded at 1/2 to 1/8 scale with JPEG DCT scaling, which keeps the short side at 1024 px or more. OpenFake's Pexels photos reach 50 MP. Training, evaluation and the app share this decoder (`open_rgb` in `src/data.py`), so they all see the same pixels.
+- **Fast decoding of huge photos.** JPEGs whose short side is at least 2048 px are decoded at 1/2 to 1/8 scale with JPEG DCT scaling, which keeps both sides at 512 px or more. OpenFake's Pexels photos reach 50 MP, and a 45 MP photo decodes in about 0.15 s. It also narrows the size gap between huge camera photos and the ~1024 px AI images. The stage-1 model was trained with a 1024 px floor.
+- **Unreadable files** (corrupt, or a format PIL can't open) are replaced by the next readable image together with that image's labels, and a warning is printed. A blank image never enters training with the wrong label. Training, evaluation and the app share this decoder (`open_rgb` in `src/data.py`), so they all see the same pixels.
 - **Labels.** AI images whose generator is unknown (ArtiFact, Kaggle) train only the real-vs-AI head. Sources without a validation split get a fixed 5 % of their training images, chosen by a hash of the file path.
 
 ## Windows notes
@@ -177,7 +206,7 @@ streamlit run app/streamlit_app.py    # UI:  http://localhost:8501
   ```
   The same works for `-m src.train ...` and `-m src.download_data ...`. To stop a job, end its `python.exe` in Task Manager. To continue, rerun the pipeline or the download, or rerun training with `--resume`.
 - Antivirus can lock a freshly written checkpoint for a moment. Saving retries for up to a minute. If the file stays locked, the new checkpoint is kept as `<name>.pt.tmp` and training continues.
-- `src/pipeline.py`, and the check in `src/download_data.py` for shards claimed by a stopped process, use Windows tools (PowerShell, `tasklist`).
+- `src/pipeline.py` and the check in `src/download_data.py` for shards claimed by a stopped process use PowerShell and `tasklist` on Windows, and `ps` and `os.kill(pid, 0)` elsewhere.
 
 ## Results
 
@@ -197,8 +226,10 @@ src/augment.py          robustness corruptions, MatchJpeg, test conditions
 src/model.py            CLIP ViT backbone + two heads, checkpoint loading
 src/train.py            training (--init-from, --resume)
 src/evaluate.py         robustness, per-generator and confusion reports
-src/pipeline.py         unattended stage 2: downloads -> manifest -> training -> evaluation
+src/pipeline.py         unattended stage 2: downloads -> manifest -> training -> evaluation -> calibration
+src/calibrate.py        confidence calibration: temperatures, "Uncertain" band, "unknown generator" cutoff
 src/predictor.py        inference, Grad-CAM, FFT spectrum, metadata check
+src/provenance.py       file metadata: EXIF, XMP / IPTC source type, PNG generation parameters, C2PA claims
 api/main.py             FastAPI backend
 app/streamlit_app.py    Streamlit UI
 ```

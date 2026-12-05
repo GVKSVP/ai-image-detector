@@ -8,16 +8,18 @@ from torchvision import transforms as T
 from src.augment import RandomCorruption
 
 
-DRAFT_SIZE = 1024
+DRAFT_MIN_SIDE = 2048  # JPEGs whose short side is at least this are decoded at reduced scale
+DRAFT_SIZE = 512       # ... keeping both sides >= this (stage 1 used 1024)
 
 
 def open_rgb(src) -> Image.Image:
     """Open an image (path or file object) as RGB.
-    Very large JPEGs (e.g. 24-45 MP Pexels photos in OpenFake) are decoded at 1/2-1/8 scale using
-    JPEG DCT scaling, which is many times faster; the short side stays >= 1024 px and the model
-    sees 224 px crops anyway. Used by training, evaluation and the app, so all see the same pixels."""
+    Very large JPEGs (e.g. 24-50 MP Pexels photos in OpenFake) are decoded at 1/2-1/8 scale using
+    JPEG DCT scaling, which is many times faster (3x vs a 1024 px target); both sides stay >= 512 px
+    and the model sees 224 px crops anyway. It also narrows the size gap between huge camera photos
+    and ~1024 px AI images. Used by training, evaluation and the app, so all see the same pixels."""
     img = Image.open(src)
-    if img.format == "JPEG" and min(img.size) >= 2 * DRAFT_SIZE:
+    if img.format == "JPEG" and min(img.size) >= DRAFT_MIN_SIDE:
         img.draft("RGB", (DRAFT_SIZE, DRAFT_SIZE))
     return img.convert("RGB")
 
@@ -45,11 +47,17 @@ class ManifestDataset(Dataset):
         return len(self.df)
 
     def __getitem__(self, i):
-        r = self.df.iloc[i]
-        try:
-            img = open_rgb(r.path)
-        except Exception:
-            img = Image.new("RGB", (256, 256))  # unreadable file: keep the batch going
+        # An unreadable file (corrupt, or a format PIL can't open) is replaced by the next readable row,
+        # image AND labels together, so it never adds a mislabeled blank image to training.
+        for k in range(len(self.df)):
+            r = self.df.iloc[(i + k) % len(self.df)]
+            try:
+                img = open_rgb(r.path)
+                break
+            except Exception as e:
+                print(f"WARNING: unreadable image skipped: {r.path} ({type(e).__name__}: {e})", flush=True)
+        else:
+            raise RuntimeError("no readable image in the dataset")
         if self.match_jpeg and self.match_jpeg.applies_to(r.path, r.source):
             img = self.match_jpeg(img, r.path, r.source)
         if self.pre:

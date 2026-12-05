@@ -19,6 +19,9 @@ REAL_NAMES = {"real", "nature", "human",
 SD_FAMILY = ("juggernaut", "realvis", "dreamshaper", "epicrealism", "epic_realism", "epicdream",
              "realistic_vision", "touchofrealism", "cyberrealistic", "pony", "illustrious", "animagine",
              "noobai", "_xl", "xl_")
+# Flux-based models whose names don't say "flux": Chroma (from FLUX.1-schnell), Mystic (Freepik / HF Mystic,
+# FLUX.1-dev base), the "Amateur Photography [Flux Dev]" LoRA.
+FLUX_FAMILY = ("chroma", "mystic", "amateur_photography")
 
 
 def generator_from_name(name: str):
@@ -36,7 +39,7 @@ def generator_from_name(name: str):
         return "openai"
     if re.search(r"imagen(?!et)", n) or "nano_banana" in n or "gemini" in n:  # not "...imagenet..."
         return "google"
-    if "flux" in n:
+    if "flux" in n or n.startswith(FLUX_FAMILY):
         return "flux"
     if ("stable" in n or n.startswith("sd") or "wukong" in n or "sdxl" in n or n.endswith("xl")
             or any(k in n for k in SD_FAMILY)):

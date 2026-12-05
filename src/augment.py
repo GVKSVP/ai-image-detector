@@ -3,12 +3,21 @@ import hashlib
 import io
 import random
 
+import numpy as np
 from PIL import Image, ImageFilter
 
 
 def jpeg(img: Image.Image, quality: int) -> Image.Image:
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=quality)
+    buf.seek(0)
+    return Image.open(buf).convert("RGB")
+
+
+def webp(img: Image.Image, quality: int) -> Image.Image:
+    """Lossy WebP re-save (many websites and apps serve images as WebP)."""
+    buf = io.BytesIO()
+    img.save(buf, format="WEBP", quality=quality)
     buf.seek(0)
     return Image.open(buf).convert("RGB")
 
@@ -85,8 +94,25 @@ def blur(img: Image.Image, radius: float) -> Image.Image:
     return img.filter(ImageFilter.GaussianBlur(radius))
 
 
+def noise(img: Image.Image, sigma: float) -> Image.Image:
+    """Gaussian pixel noise (sensor noise, re-captures). Seeded from `random`, which PyTorch seeds per worker."""
+    a = np.asarray(img, dtype=np.float32)
+    a = a + np.random.default_rng(random.getrandbits(32)).normal(0.0, sigma, a.shape)
+    return Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
+
+
+def sharpen(img: Image.Image, radius: float, percent: int = 100) -> Image.Image:
+    """Unsharp mask, as many apps apply after downscaling."""
+    return img.filter(ImageFilter.UnsharpMask(radius=radius, percent=percent, threshold=0))
+
+
 class RandomCorruption:
-    """Applies 1-3 random corruptions (JPEG, rescale, blur) with probability p."""
+    """With probability p, degrade the image the way sharing and re-saving do: some of rescale /
+    blur / noise / sharpen in random order, then usually a lossy re-save (JPEG, sometimes WebP).
+    Same pickled state as the older version (only p)."""
+
+    DEGRADE = (("rescale", 0.6), ("blur", 0.4), ("noise", 0.2), ("sharpen", 0.15))  # (op, chance)
+    COMPRESS = 0.85  # chance of a final lossy re-save: JPEG q30-95 (75%) or WebP q40-95 (25%)
 
     def __init__(self, p=0.7):
         self.p = p
@@ -94,26 +120,33 @@ class RandomCorruption:
     def __call__(self, img):
         if random.random() > self.p:
             return img
-        ops = random.sample(["jpeg", "rescale", "blur"], k=random.randint(1, 3))
+        ops = [op for op, chance in self.DEGRADE if random.random() < chance]
+        random.shuffle(ops)
         for op in ops:
-            if op == "jpeg":
-                img = jpeg(img, random.randint(30, 95))
-            elif op == "rescale":
+            if op == "rescale":
                 img = rescale(img, random.uniform(0.25, 0.9))
-            else:
+            elif op == "blur":
                 img = blur(img, random.uniform(0.1, 1.5))
+            elif op == "noise":
+                img = noise(img, random.uniform(1.0, 5.0))
+            else:
+                img = sharpen(img, random.uniform(0.5, 2.0), random.randint(50, 150))
+        if not ops or random.random() < self.COMPRESS:
+            img = jpeg(img, random.randint(30, 95)) if random.random() < 0.75 else webp(img, random.randint(40, 95))
         return img
 
 
 class Condition:
     """Picklable fixed corruption (DataLoader workers on Windows can't pickle lambdas)."""
 
+    OPS = {"jpeg": jpeg, "webp": webp, "rescale": rescale, "blur": blur}
+
     def __init__(self, *steps):
         self.steps = steps  # e.g. ("rescale", 0.5), ("jpeg", 70)
 
     def __call__(self, img):
         for op, arg in self.steps:
-            img = {"jpeg": jpeg, "rescale": rescale, "blur": blur}[op](img, arg)
+            img = self.OPS[op](img, arg)
         return img
 
 
@@ -123,6 +156,7 @@ TEST_CONDITIONS = {
     "jpeg_90": Condition(("jpeg", 90)),
     "jpeg_70": Condition(("jpeg", 70)),
     "jpeg_50": Condition(("jpeg", 50)),
+    "webp_75": Condition(("webp", 75)),
     "resize_0.5": Condition(("rescale", 0.5)),
     "resize_0.25": Condition(("rescale", 0.25)),
     "blur_1.0": Condition(("blur", 1.0)),
