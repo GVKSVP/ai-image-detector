@@ -37,27 +37,41 @@ def jpeg_quality(path) -> int | None:
 
 
 class MatchJpeg:
-    """JPEG-compresses lossless (PNG) images at a quality drawn from the real photos' qualities.
+    """JPEG-compresses non-JPEG (PNG/WebP/BMP) images at a quality drawn from the real photos of the
+    same source.
 
-    Why: in GenImage every real photo is a JPEG and every AI image is a PNG, so without this
-    the model can learn "JPEG traces = real" instead of what AI images look like.
-    Training draws a random quality; validation/test uses a fixed one per file (repeatable).
+    Why: in GenImage every real photo is a JPEG and every AI image is a PNG; in OpenFake 98% of reals
+    are JPEG but ~74% of fakes are PNG/WebP. Without this the model can learn "JPEG traces = real"
+    instead of what AI images look like. Training draws a random quality; validation uses a fixed one
+    per file (repeatable).
     """
 
-    LOSSLESS = {".png", ".bmp"}
+    NON_JPEG = {".png", ".bmp", ".webp"}
 
-    def __init__(self, qualities, deterministic=False):
-        self.qualities = list(qualities)
+    def __init__(self, qualities_by_source: dict, deterministic=False):
+        self.q = {s: list(v) for s, v in qualities_by_source.items() if v}
         self.deterministic = deterministic
+        self.legacy = False
 
-    def applies_to(self, path: str) -> bool:
-        return bool(self.qualities) and path[path.rfind("."):].lower() in self.LOSSLESS
+    def __setstate__(self, state):
+        # A training process started with the older version (one quality list for all sources) pickles
+        # {"qualities", "deterministic"}; its DataLoader workers re-import this file, so accept that too.
+        if "qualities" in state:
+            state = {"q": {None: list(state["qualities"])}, "deterministic": state["deterministic"], "legacy": True}
+        self.__dict__.update(state)
 
-    def __call__(self, img: Image.Image, path: str) -> Image.Image:
+    def applies_to(self, path: str, source: str) -> bool:
+        ext = path[path.rfind("."):].lower()
+        if self.legacy:
+            return bool(self.q[None]) and ext in {".png", ".bmp"}  # old behaviour, unchanged
+        return source in self.q and ext in self.NON_JPEG
+
+    def __call__(self, img: Image.Image, path: str, source: str) -> Image.Image:
+        qs = self.q[None if self.legacy else source]
         if self.deterministic:
-            q = self.qualities[int(hashlib.md5(path.encode()).hexdigest(), 16) % len(self.qualities)]
+            q = qs[int(hashlib.md5(path.encode()).hexdigest(), 16) % len(qs)]
         else:
-            q = random.choice(self.qualities)
+            q = random.choice(qs)
         return jpeg(img, q)
 
 

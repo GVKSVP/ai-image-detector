@@ -2,9 +2,13 @@
 
 python -m src.train                              # fresh run (configs/config.yaml)
 python -m src.train configs/config.yaml --resume # continue after an interruption
+python -m src.train configs/config.yaml --init-from checkpoints/best.pt
+    # new run that starts from a trained model's weights (fresh optimizer and LR schedule);
+    # a checkpoint with fewer generator classes is fine: the generator head is grown
 """
 import math
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -18,8 +22,8 @@ from tqdm import tqdm
 
 from src.augment import MatchJpeg
 from src.data import ManifestDataset, balanced_sampler, build_transforms, real_jpeg_qualities
-from src.labels import IGNORE
-from src.model import Detector
+from src.labels import GENERATORS, IGNORE
+from src.model import Detector, load_weights
 
 
 @torch.no_grad()
@@ -41,7 +45,7 @@ def evaluate(model, loader, device):
     }
 
 
-def main(cfg_path="configs/config.yaml", resume=False):
+def main(cfg_path="configs/config.yaml", resume=False, init_from=None):
     cfg = yaml.safe_load(open(cfg_path))
     tc, mc, dc = cfg["train"], cfg["model"], cfg["data"]
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -49,19 +53,21 @@ def main(cfg_path="configs/config.yaml", resume=False):
 
     df = pd.read_csv(dc["manifest"])
     train_df, val_df = df[df.split == "train"], df[df.split == "val"]
-    if len(val_df) > 20000:  # keep validation quick
-        val_df = val_df.groupby("source", group_keys=False).apply(lambda g: g.sample(min(len(g), 5000), random_state=0))
-    print(f"train {len(train_df):,} | val {len(val_df):,} | device {device}")
+    if len(val_df) > 20000:  # keep validation quick: at most 5000 per source
+        val_df = pd.concat(g.sample(min(len(g), 5000), random_state=0) for _, g in val_df.groupby("source"))
+    print(f"train {len(train_df):,} | val {len(val_df):,} | device {device} | {len(GENERATORS)} generator classes")
 
-    model = Detector(mc["backbone"], mc["pretrained"], mc["dropout"]).to(device)
+    model = Detector(mc["backbone"], mc["pretrained"], mc["dropout"], num_generators=len(GENERATORS)).to(device)
+    if init_from and not resume:
+        print(f"init-from {init_from}: {load_weights(model, torch.load(init_from, map_location=device, weights_only=False))}")
     dcfg = model.data_config()
     mean, std, size = dcfg["mean"], dcfg["std"], tc["image_size"]
 
-    # Remove the PNG-vs-JPEG shortcut (GenImage: real = JPEG, fake = PNG). See augment.MatchJpeg.
-    quals = real_jpeg_qualities(train_df) if tc.get("match_png_jpeg", True) else []
-    if quals:
-        qs = sorted(quals)
-        print(f"match_png_jpeg: PNGs get JPEG quality drawn from {len(qs)} real photos "
+    # Remove the PNG/WebP-vs-JPEG shortcut (GenImage, OpenFake: reals JPEG, many fakes PNG). See augment.MatchJpeg.
+    quals = real_jpeg_qualities(train_df) if tc.get("match_png_jpeg", True) else {}
+    for source, qs in sorted(quals.items()):
+        qs = sorted(qs)
+        print(f"match_png_jpeg [{source}]: non-JPEG files get JPEG quality drawn from {len(qs)} real photos "
               f"(min {qs[0]}, median {qs[len(qs) // 2]}, max {qs[-1]})")
     train_match, val_match = (MatchJpeg(quals), MatchJpeg(quals, deterministic=True)) if quals else (None, None)
 
@@ -77,7 +83,7 @@ def main(cfg_path="configs/config.yaml", resume=False):
     opt = torch.optim.AdamW([
         {"params": model.backbone.parameters(), "lr": tc["lr_backbone"]},
         {"params": list(model.binary_head.parameters()) + list(model.gen_head.parameters()), "lr": tc["lr_heads"]},
-    ], weight_decay=tc["weight_decay"])
+    ], weight_decay=tc["weight_decay"], fused=device == "cuda")  # fused: one CUDA kernel per step, faster
     total = tc["epochs"] * tc["steps_per_epoch"]
     warm = min(500, total // 10)
     scaler = torch.amp.GradScaler(enabled=device == "cuda")
@@ -112,7 +118,8 @@ def main(cfg_path="configs/config.yaml", resume=False):
         scaler.load_state_dict(state["scaler"])
     state = None  # free memory
 
-    meta = {"backbone": mc["backbone"], "image_size": size, "mean": mean, "std": std, "png_jpeg_qualities": quals}
+    meta = {"backbone": mc["backbone"], "image_size": size, "mean": mean, "std": std, "png_jpeg_qualities": quals,
+            "generators": GENERATORS}
     Path(tc["checkpoint"]).parent.mkdir(parents=True, exist_ok=True)
     for epoch in range(start_epoch, tc["epochs"]):
         model.train()
@@ -151,13 +158,24 @@ def val_score(m):
 
 
 def save_atomic(obj, path):
-    """Write to a temp file, then rename, so a crash mid-save never leaves a broken checkpoint."""
+    """Write to a temp file, then rename, so a crash mid-save never leaves a broken checkpoint.
+    On Windows the rename can fail for a moment ("Access is denied") while antivirus scans the
+    freshly written file, so retry for up to a minute; if it still fails, keep the .tmp and go on
+    training instead of crashing (this crash ended stage 1 at epoch 5 on 2026-12-05)."""
     tmp = f"{path}.tmp"
     torch.save(obj, tmp)
-    os.replace(tmp, path)
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(3)
+    print(f"  WARNING: could not replace {path} (file locked); the new checkpoint is in {tmp}", flush=True)
 
 
 if __name__ == "__main__":
     import sys
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    main(*args[:1], resume="--resume" in sys.argv)
+    argv = sys.argv[1:]
+    init = argv[argv.index("--init-from") + 1] if "--init-from" in argv else None
+    args = [a for a in argv if not a.startswith("--") and a != init]
+    main(*args[:1], resume="--resume" in argv, init_from=init)

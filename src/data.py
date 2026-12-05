@@ -8,6 +8,20 @@ from torchvision import transforms as T
 from src.augment import RandomCorruption
 
 
+DRAFT_SIZE = 1024
+
+
+def open_rgb(src) -> Image.Image:
+    """Open an image (path or file object) as RGB.
+    Very large JPEGs (e.g. 24-45 MP Pexels photos in OpenFake) are decoded at 1/2-1/8 scale using
+    JPEG DCT scaling, which is many times faster; the short side stays >= 1024 px and the model
+    sees 224 px crops anyway. Used by training, evaluation and the app, so all see the same pixels."""
+    img = Image.open(src)
+    if img.format == "JPEG" and min(img.size) >= 2 * DRAFT_SIZE:
+        img.draft("RGB", (DRAFT_SIZE, DRAFT_SIZE))
+    return img.convert("RGB")
+
+
 def build_transforms(image_size, mean, std, train, robust_p=0.7):
     norm = [T.ToTensor(), T.Normalize(mean, std)]
     if train:
@@ -33,11 +47,11 @@ class ManifestDataset(Dataset):
     def __getitem__(self, i):
         r = self.df.iloc[i]
         try:
-            img = Image.open(r.path).convert("RGB")
+            img = open_rgb(r.path)
         except Exception:
             img = Image.new("RGB", (256, 256))  # unreadable file: keep the batch going
-        if self.match_jpeg and self.match_jpeg.applies_to(r.path):
-            img = self.match_jpeg(img, r.path)
+        if self.match_jpeg and self.match_jpeg.applies_to(r.path, r.source):
+            img = self.match_jpeg(img, r.path, r.source)
         if self.pre:
             img = self.pre(img)
         return (self.transform(img),
@@ -45,18 +59,22 @@ class ManifestDataset(Dataset):
                 torch.tensor(r.generator, dtype=torch.long))
 
 
-def real_jpeg_qualities(df: pd.DataFrame, max_files=1000, seed=0):
-    """JPEG qualities of real photos in the sources that also contain PNG files (GenImage).
-    MatchJpeg compresses those PNGs at these qualities so file format can't give the label away."""
-    from src.augment import jpeg_quality
+def real_jpeg_qualities(df: pd.DataFrame, max_files=1000, seed=0) -> dict:
+    """{source: JPEG qualities of its real photos}, for sources that also contain non-JPEG files
+    (GenImage, OpenFake). MatchJpeg compresses those files at these qualities so the file format
+    can't give the label away."""
+    from src.augment import MatchJpeg, jpeg_quality
 
-    is_png = df.path.str.lower().str.endswith(".png")
-    png_sources = df[is_png].source.unique()
-    reals = df[(df.binary == 0) & df.source.isin(png_sources) & ~is_png]
-    if reals.empty:
-        return []
-    paths = reals.path.sample(min(max_files, len(reals)), random_state=seed)
-    return [q for q in (jpeg_quality(p) for p in paths) if q]
+    ext = df.path.str.lower().str.extract(r"(\.[a-z0-9]+)$")[0]
+    non_jpeg = ext.isin(MatchJpeg.NON_JPEG)
+    out = {}
+    for source in sorted(df[non_jpeg].source.unique()):
+        reals = df[(df.source == source) & (df.binary == 0) & ext.isin([".jpg", ".jpeg"])]
+        if reals.empty:
+            continue
+        paths = reals.path.sample(min(max_files, len(reals)), random_state=seed)
+        out[source] = [q for q in (jpeg_quality(p) for p in paths) if q]
+    return out
 
 
 def balanced_sampler(df: pd.DataFrame, source_weights: dict, num_samples: int):

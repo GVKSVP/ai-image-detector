@@ -1,3 +1,8 @@
+# Stage 2: all datasets incl. OpenFake, 8 generator classes.
+# Started from the stage-1 model:  python -m src.train configs/config.yaml --init-from checkpoints/best.pt
+# Resume after an interruption:    python -m src.train configs/config.yaml --resume
+# (Stage 1 = configs/stage1.yaml.)
+
 # ---- Data: point these at where you extracted each dataset (leave "" to skip) ----
 data:
   # Filled by `python -m src.download_data`  ->  <source>/<split>/<real|fake|generator>/
@@ -5,11 +10,14 @@ data:
   genimage: "data/raw/genimage"        # Tiny-GenImage (35k, 8 generators)
   artifact: "data/raw/artifact"        # ArtiFact subset (100k)
   kaggle: "data/raw/kaggle"            # Kaggle "AI vs Human generated" (80k)
+  openfake: "data/raw/openfake"        # OpenFake core/train, 28 of 608 shards (20 + 8 "openfake_more", ~111k, modern generators)
+  openfake_test: "data/raw/openfake_test"      # OpenFake core/test: held-out generators (test only)
+  openfake_reddit: "data/raw/openfake_reddit"  # OpenFake reddit/test: in-the-wild images (test only)
   own_test: "data/raw/own_test"        # YOUR images: own_test/{real,midjourney,dalle,stable_diffusion,...}/
   manifest: "data/manifest.csv"
   val_percent: 5                       # used where a dataset has no val split
-  # Sampling weight per source (balances huge GenImage vs small datasets; CIFAKE is 32x32 so weighted low)
-  source_weights: {cifake: 0.3, genimage: 1.0, artifact: 1.0, kaggle: 1.0}
+  # Sampling weight per source (CIFAKE is 32x32 so weighted low; OpenFake has the modern generators, so high)
+  source_weights: {cifake: 0.3, genimage: 1.0, artifact: 1.0, kaggle: 1.0, openfake: 2.0}
 
 # ---- Model ----
 model:
@@ -21,14 +29,14 @@ model:
 train:
   image_size: 224
   batch_size: 32
-  epochs: 8
+  epochs: 6                   # stage 2 starts from a trained model, so fewer epochs than stage 1 (8)
   lr_backbone: 1.0e-5
   lr_heads: 1.0e-3
   weight_decay: 0.05
   gen_loss_weight: 0.5        # weight of the "which generator" loss vs the real/fake loss
   robust_aug_prob: 0.7        # chance of JPEG / resize / blur corruption per training image
-  match_png_jpeg: true        # JPEG-compress PNG fakes like the real photos (GenImage: real=JPEG, fake=PNG shortcut)
+  match_png_jpeg: true        # JPEG-compress PNG/WebP fakes like each source's real photos (format shortcut)
   num_workers: 4
   steps_per_epoch: 4000       # sampled steps per epoch (dataset is too big to sweep fully)
-  checkpoint: "checkpoints/best.pt"
-  last_checkpoint: "checkpoints/last.pt"   # full state saved every epoch, used by --resume
+  checkpoint: "checkpoints/v2/best.pt"
+  last_checkpoint: "checkpoints/v2/last.pt"   # full state saved every epoch, used by --resume

@@ -16,17 +16,31 @@ st.caption("Detects AI-generated images, guesses the generator, and explains why
 up = st.file_uploader("Upload an image", type=["jpg", "jpeg", "png", "webp"])
 if up:
     raw = up.getvalue()
-    with st.spinner("Analyzing..."):
-        r = requests.post(f"{API}/analyze", files={"file": (up.name, raw)}, timeout=120)
+    try:
+        with st.spinner("Analyzing..."):
+            r = requests.post(f"{API}/analyze", files={"file": (up.name, raw)}, timeout=120)
+    except requests.RequestException as e:
+        st.error(f"Cannot reach the detector API at {API} ({type(e).__name__}). "
+                 "Start it first: uvicorn api.main:app")
+        st.stop()
     if r.status_code != 200:
-        st.error(r.json().get("detail", r.text))
+        try:
+            msg = r.json().get("detail", r.text)
+        except ValueError:  # not a JSON error body
+            msg = r.text or f"HTTP {r.status_code}"
+        st.error(msg)
         st.stop()
     res = r.json()
 
     p = res["prob_ai"]
     c1, c2 = st.columns([1, 1])
     with c1:
-        st.image(Image.open(io.BytesIO(raw)), caption="Uploaded image", use_container_width=True)
+        preview = Image.open(io.BytesIO(raw))
+        preview.draft("RGB", (1600, 1600))  # huge JPEG photos: decode at reduced size (much faster)
+        preview.thumbnail((1600, 1600))
+        if preview.mode not in ("RGB", "RGBA", "L"):
+            preview = preview.convert("RGB")
+        st.image(preview, caption="Uploaded image", width="stretch")
     with c2:
         color = "red" if p >= 0.5 else "green"
         st.markdown(f"## :{color}[{res['verdict']}]")
@@ -38,9 +52,9 @@ if up:
     st.subheader("Why? Explainability")
     e1, e2 = st.columns(2)
     e1.image(base64.b64decode(res["gradcam_png"]), caption="Grad-CAM: regions that drove the AI score",
-             use_container_width=True)
+             width="stretch")
     e2.image(base64.b64decode(res["spectrum_png"]), caption="Frequency spectrum: AI images often show grid/star patterns",
-             use_container_width=True)
+             width="stretch")
 
     st.subheader("Metadata check")
     md = res["metadata"]

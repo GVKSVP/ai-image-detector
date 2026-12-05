@@ -55,7 +55,7 @@ def scan_source(name: str, root: Path, val_pct: int, test_only=False):
 def main(cfg_path="configs/config.yaml"):
     cfg = yaml.safe_load(open(cfg_path))["data"]
     rows = []
-    for name in ("cifake", "genimage", "artifact", "kaggle", "own_test"):
+    for name in ("cifake", "genimage", "artifact", "kaggle", "openfake", "openfake_test", "openfake_reddit", "own_test"):
         root = Path(cfg.get(name) or "")
         if not cfg.get(name) or not root.exists() or not any(root.iterdir()):
             print(f"[skip] {name}: {root} not found / empty")
@@ -68,6 +68,16 @@ def main(cfg_path="configs/config.yaml"):
     df.to_csv(cfg["manifest"], index=False)
     print("\nimages per source/split/binary:")
     print(df.groupby(["source", "split", "binary"]).size().unstack(fill_value=0).to_string())
+
+    # Folder -> class mapping report, to check the name rules in src/labels.py
+    names = {i: g for g, i in GEN_TO_IDX.items()} | {IGNORE: "unknown"}
+    mp = (df.assign(folder=df.path.str.rsplit("/", n=2).str[-2], cls=df.generator.map(names))
+            .groupby(["source", "folder", "binary", "cls"]).size().rename("images").reset_index())
+    out = Path(cfg["manifest"]).with_name("generator_mapping.csv")
+    mp.to_csv(out, index=False)
+    print(f"\nfolder -> class mapping written to {out}")
+    print("\nimages per generator class (train split):")
+    print(df[df.split == "train"].generator.map(names).value_counts().to_string())
 
 
 if __name__ == "__main__":

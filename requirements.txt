@@ -14,7 +14,7 @@ tqdm
 fastapi
 uvicorn[standard]
 python-multipart
-streamlit
+streamlit>=1.57      # width="stretch" in st.image
 requests
 huggingface_hub>=0.30   # dataset download (src/download_data.py)
 pyarrow>=15             # reads the Hugging Face parquet shards
