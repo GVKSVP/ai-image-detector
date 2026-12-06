@@ -10,9 +10,12 @@ services:
       MODE: api
       CHECKPOINT: /app/checkpoints/v2/best.pt
       DEVICE: cpu
+      # SCAN: "on"        # whole-image scan + AI map: default auto = on with a GPU, off on a CPU (~8x slower)
       # MODEL_URL: https://huggingface.co/<user>/<model-repo>/resolve/main/best.pt   (needs a writable volume)
     volumes:
       - ./checkpoints:/app/checkpoints:ro
+      - ./data/raw/feedback:/app/data/raw/feedback                # corrections from the app ("Is this verdict wrong?")
+      - ./data/custom_generators:/app/data/custom_generators:ro   # generators taught by example (optional)
     ports:
       - "8000:8000"
     restart: unless-stopped

@@ -272,7 +272,7 @@ def _on_inference_thread(method):
 
 
 class Predictor:
-    def __init__(self, ckpt_path="checkpoints/best.pt", device=None, workers=6):
+    def __init__(self, ckpt_path="checkpoints/best.pt", device=None, workers=6, scan_default=None):
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.amp = torch.device(self.device).type == "cuda"  # fp16 on GPU
         self.model, ck = load_detector(ckpt_path, self.device)
@@ -289,14 +289,20 @@ class Predictor:
         self.prefix = getattr(bb, "num_prefix_tokens", 1)
         self.calib = load_calibration(ckpt_path, ck)
         self.scan_calib = (self.calib or {}).get("scan")  # the whole-image scan needs its own calibration
+        # scan when the request doesn't say: None = only on a GPU (on a CPU 11 views take ~1 s instead of ~0.15 s)
+        self.scan_default = self.amp if scan_default is None else bool(scan_default)
         self.info = {"checkpoint": _shown_path(ckpt_path), "epoch": ck.get("epoch"),
-                     "calibrated": self.calib is not None, "scan_available": self.scan_calib is not None}
+                     "calibrated": self.calib is not None, "scan_available": self.scan_calib is not None,
+                     "scan_default": self.scan_calib is not None and self.scan_default}
         self.lock = threading.Lock()  # one model call at a time: the Grad-CAM hook sits on the shared model
         self.runner = ThreadPoolExecutor(1, thread_name_prefix="inference")  # see _on_inference_thread
         self.pool = ThreadPoolExecutor(workers, thread_name_prefix="predictor")  # long-lived helper threads
         self.expert, self.expert_fit = None, None
         ex = (self.calib or {}).get("expert") or {}
-        if self.scan_calib is not None and ex.get("use") and Path(ex.get("checkpoint", "")).exists():
+        if ex.get("use") and not Path(ex.get("checkpoint", "")).exists():
+            log.warning("the calibration turns the second expert on, but %s is missing: running without it",
+                        ex.get("checkpoint"))
+        elif self.scan_calib is not None and ex.get("use"):
             from src.expert import load_expert
             self.expert, eck = load_expert(ex["checkpoint"], self.device)
             self.expert_fit = {**ex, "crop": eck["crop"]}
@@ -325,8 +331,9 @@ class Predictor:
         """Input tensors for one image: the center crop, or with scan all 11 views (center crop first)."""
         return [self.tf(v) for v in scan_views(img, self.size)] if scan else [self._prep(img)[1]]
 
-    def _use_scan(self, scan):
-        return self.scan_calib is not None and (scan is None or bool(scan))
+    def use_scan(self, scan=None) -> bool:
+        """Whether a request scans: as asked (None = the default), and only if the scan is calibrated."""
+        return self.scan_calib is not None and (self.scan_default if scan is None else bool(scan))
 
     def _expert_inputs(self, img):
         from src.expert import expert_views
@@ -445,7 +452,7 @@ class Predictor:
         raw: the file bytes. img: the decoded image, if the caller has it.
         scan: whole-image scan (None = whenever its calibration exists); adds "scan" (tile scores) and,
         with explain, the AI map image (ai_map_<format>)."""
-        scan = self._use_scan(scan)
+        scan = self.use_scan(scan)
         k = SCAN_VIEWS if scan else 1
         calib = self.scan_calib if scan else self.calib
         t0 = time.perf_counter()
@@ -509,7 +516,7 @@ class Predictor:
     def predict_batch(self, raws: list, scan=None) -> list:
         """Verdicts for several files with batched model passes (no explanation images). A file that
         can't be read gets {"error": message} in its place."""
-        scan = self._use_scan(scan)
+        scan = self.use_scan(scan)
         k = SCAN_VIEWS if scan else 1
         calib = self.scan_calib if scan else self.calib
         metas = [self.pool.submit(lambda r=r: (provenance.inspect(r), image_facts(r))) for r in raws]

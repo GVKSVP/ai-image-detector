@@ -166,7 +166,7 @@ The model was trained on crops covering 40–100% of the image, but a single cen
 | real photos flagged as AI: OpenFake test · Reddit | 4.3% · 5.1% | **2.7% · 2.3%** |
 | AI caught when 3% of reals are flagged: OpenFake test · Reddit · ArtiFact | 0.767 · 0.669 · 0.895 | **0.821 · 0.691 · 0.910** |
 
-It is a little more cautious at the default threshold: on Reddit, accuracy at 0.5 goes from 0.751 to 0.732, because it flags fewer of both reals and fakes. The 9 tile scores are returned as `scan.tiles` and drawn as the AI map. The scan is on by default when the calibration has a `"scan"` section; `scan=false` uses the center crop only (faster on a CPU).
+It is a little more cautious at the default threshold: on Reddit, accuracy at 0.5 goes from 0.751 to 0.732, because it flags fewer of both reals and fakes. The 9 tile scores are returned as `scan.tiles` and drawn as the AI map. It needs a `"scan"` section in the calibration. By default it runs when the API has a GPU; on a CPU it takes about 1 s per image instead of 0.15 s, so there it is off unless the environment variable `SCAN=on` is set or a request asks `scan=true`. `scan=false` always uses the center crop only.
 
 ### Teach it a new generator (fingerprints)
 
@@ -200,9 +200,9 @@ streamlit run app/streamlit_app.py    # UI:  http://localhost:8501
 - **Which model:** the `CHECKPOINT` environment variable if it is set. Otherwise `train.checkpoint` from `configs/config.yaml` (`checkpoints/v2/best.pt`) if that file exists, otherwise `checkpoints/best.pt`. Class names come from the checkpoint.
 - **UI → API:** the UI sends images to `API_URL` (default `http://127.0.0.1:8000`) and accepts JPG, PNG and WebP. Streamlit listens on all network interfaces by default; add `--server.address 127.0.0.1` to keep it on your machine.
 - **API:**
-  - `GET /health` returns `{"ok": true, "device": ..., "model": {"checkpoint", "epoch", "calibrated", "scan_available"}}`.
+  - `GET /health` returns `{"ok": true, "device": ..., "model": {"checkpoint", "epoch", "calibrated", "scan_available", "scan_default", "expert"}}`. A 503 from `/feedback` means the server's feedback folder is not writable.
   - `POST /analyze` takes the image in the multipart field `file` (max 25 MB). It returns `verdict` (`AI-generated`, `Real` or `Uncertain`), `prob_ai` (calibrated), `prob_ai_raw`, `prob_ai_final` (after metadata), `pixel_verdict`, `likely_generator` (null for real images, `unknown` when no known family fits), `generator_probs`, `basis` (`pixels` or `metadata+pixels`), `reasons` (plain-English lines), `metadata`, `image` (format, size, JPEG quality), `model`, `timings_ms` and `cached`; `scan` (`tiles`: P(AI) of the 9 tiles, row by row) when the whole-image scan ran; `custom_generator` when you taught it generators.
-  - Options: `explain=true` (default) adds `gradcam_<fmt>` and `spectrum_<fmt>` (base64) and `stability` (P(AI) after each corruption, the survival test); `explain=false` is the fast path. `image_format=png` (default) or `jpeg` (much faster and smaller). With the scan, `explain=true` also adds the AI map `ai_map_<fmt>`. `scan=true` (default) or `false`.
+  - Options: `explain=true` (default) adds `gradcam_<fmt>` and `spectrum_<fmt>` (base64) and `stability` (P(AI) after each corruption, the survival test); `explain=false` is the fast path. `image_format=png` (default) or `jpeg` (much faster and smaller). With the scan, `explain=true` also adds the AI map `ai_map_<fmt>`. `scan=true` or `false` (default: the server's `SCAN` setting; `auto` = on with a GPU, off on a CPU).
   - `POST /analyze/batch` takes up to 16 files in the field `files` and scores them in one model pass (no explanation images); `scan` as above.
   - `GET /generators` lists the generators taught by example, `POST /generators/reload` re-reads `data/custom_generators/`, `POST /feedback` saves a correction (sections above).
   - Repeated uploads are answered from a small cache (SHA-256 of the bytes). Errors: 413 for files over 25 MB, 400 if the file is not a readable image.

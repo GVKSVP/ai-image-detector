@@ -1,6 +1,8 @@
 """FastAPI backend.  uvicorn api.main:app
 
-Env: CHECKPOINT (model file), DEVICE (cpu / cuda, default: cuda if available), CACHE_SIZE (results kept, 64).
+Env: CHECKPOINT (model file), DEVICE (cpu / cuda, default: cuda if available), CACHE_SIZE (results kept, 64),
+SCAN (whole-image scan by default: auto = on with a GPU, off on a CPU where it is ~8x slower; on / off),
+FEEDBACK_DIR (where corrections are saved, default data/raw/feedback/train).
 """
 import os
 
@@ -11,6 +13,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
 
 import hashlib
 import io
+import logging
 import threading
 import time
 from collections import OrderedDict
@@ -24,6 +27,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from src.labels import GENERATORS
 from src.predictor import Predictor, describe_error
 
+log = logging.getLogger(__name__)
 MAX_BYTES = 25 * 1024 * 1024
 MAX_BATCH = 16
 FEEDBACK_DIR = Path(os.getenv("FEEDBACK_DIR", "data/raw/feedback/train"))  # a training source (configs/stage3.yaml)
@@ -64,7 +68,8 @@ class ResultCache:
 
 
 app = FastAPI(title="AI Image Detector")
-predictor = Predictor(default_checkpoint(), device=os.getenv("DEVICE") or None)
+predictor = Predictor(default_checkpoint(), device=os.getenv("DEVICE") or None,
+                      scan_default={"on": True, "off": False}.get(os.getenv("SCAN", "auto").lower()))
 predictor.warmup()  # so the first request is as fast as the rest
 cache = ResultCache(int(os.getenv("CACHE_SIZE", "64")))
 
@@ -89,16 +94,17 @@ def health():
 # The predictor runs the work on its own long-lived inference thread, one request at a time.
 @app.post("/analyze")
 def analyze(file: UploadFile = File(...), explain: bool = True, image_format: Literal["png", "jpeg"] = "png",
-            scan: bool = True):
+            scan: bool | None = None):
     """explain=false: verdict, probabilities, generator, reasons and metadata only (the fast path).
     explain=true adds the Grad-CAM and spectrum images (base64, keys gradcam_<image_format> and
     spectrum_<image_format>) and the survival test. png is the default so existing clients keep working;
     jpeg is much faster to encode and 4-5x smaller.
-    scan=true (default, when the model has a scan calibration): whole-image scan, 11 views, more accurate;
-    adds "scan" (3x3 tile scores) and, with explain, the AI map (ai_map_<image_format>). scan=false: the
-    center crop only (faster on a CPU)."""
+    scan=true: whole-image scan (11 views, more accurate; needs the model's scan calibration); adds "scan"
+    (3x3 tile scores) and, with explain, the AI map (ai_map_<image_format>). scan=false: the center crop
+    only. Not given: the server's default (env SCAN; auto = on with a GPU, off on a CPU)."""
     t0 = time.perf_counter()
     raw = _read(file)
+    scan = predictor.use_scan(scan)
     key = _key(raw, explain, image_format, scan)
     hit = cache.get(key)
     if hit is not None:
@@ -142,21 +148,26 @@ def feedback(file: UploadFile = File(...), label: Literal["real", "ai"] = Form(.
     else:
         folder = "fake"  # AI, generator unknown: only the real/AI head learns from it
     d = FEEDBACK_DIR / folder
-    d.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(raw).hexdigest()[:16]
-    for old in FEEDBACK_DIR.glob(f"*/{digest}.*"):  # the same image corrected again: keep only the newest label
-        old.unlink()
-    (d / f"{digest}{ext}").write_bytes(raw)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        for old in FEEDBACK_DIR.glob(f"*/{digest}.*"):  # the same image corrected again: keep only the newest label
+            old.unlink()
+        (d / f"{digest}{ext}").write_bytes(raw)
+    except OSError as e:  # e.g. a read-only folder in a container
+        log.warning("feedback not saved: %s is not writable (%r)", FEEDBACK_DIR, e)
+        raise HTTPException(503, "Corrections can't be saved on this server (its feedback folder is not writable)")
     return {"saved": f"{folder}/{digest}{ext}", "total": sum(1 for _ in FEEDBACK_DIR.glob("*/*.*"))}
 
 
 @app.post("/analyze/batch")
-def analyze_batch(files: list[UploadFile] = File(...), scan: bool = True):
+def analyze_batch(files: list[UploadFile] = File(...), scan: bool | None = None):
     """Verdicts for up to 16 images with one batched model pass (no explanation images). Each result
     has the keys of /analyze?explain=false plus "filename"; an unreadable file gets {"filename", "error"}."""
     t0 = time.perf_counter()
     if len(files) > MAX_BATCH:
         raise HTTPException(413, f"At most {MAX_BATCH} files per batch")
+    scan = predictor.use_scan(scan)
     results, todo = [None] * len(files), []
     for i, f in enumerate(files):
         raw = f.file.read(MAX_BYTES + 1)

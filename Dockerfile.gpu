@@ -27,7 +27,8 @@ COPY src ./src
 COPY configs ./configs
 COPY deploy/start.sh ./deploy/start.sh
 RUN sed -i 's/\r$//' deploy/start.sh && chmod +x deploy/start.sh \
- && mkdir -p /app/checkpoints && chown -R app:app /app/checkpoints
+ && mkdir -p /app/checkpoints /app/data/raw/feedback/train /app/data/custom_generators \
+ && chown -R app:app /app/checkpoints /app/data
 
 USER app
 EXPOSE 8000 8501

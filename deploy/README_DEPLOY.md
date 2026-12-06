@@ -7,6 +7,21 @@ The default path is `/app/checkpoints/v2/best.pt`, i.e. `checkpoints/v2/best.pt`
 which is where training saves the model (`checkpoints/best.pt` is the older stage-1 model). Set
 `CHECKPOINT` to use another file.
 
+## Optional files and settings
+- **Whole-image scan + AI map** need a `best.calib.json` with a `"scan"` section (`python -m src.calibrate ... --scan`).
+  `SCAN=auto` (default) scans when there is a GPU; on a CPU it takes ~1 s per image instead of ~0.15 s, so it is
+  off unless you set `SCAN=on` (or a request asks `scan=true`).
+- **Second expert:** if `best.calib.json` has an `"expert"` section with `"use": true`, mount its checkpoint at the
+  path it names, relative to `/app` (normally `checkpoints/expert/best.pt`, i.e. inside the mounted folder).
+  Without the file the API logs a warning and runs without it.
+- **Teach-a-generator fingerprints:** `best.refs.npz` beside `best.pt` (stricter cutoffs), and one folder of
+  example images per generator in `/app/data/custom_generators/<name>/` (compose mounts `./data/custom_generators`).
+- **Corrections** (`POST /feedback`) are written to `/app/data/raw/feedback/train/`. Compose mounts
+  `./data/raw/feedback` there, so they survive the container. On Linux the host folder must be writable by the
+  container's user (uid 1001): `mkdir -p data/raw/feedback && sudo chown 1001 data/raw/feedback`. If it is not
+  writable, `/feedback` answers 503 and everything else works.
+- `MODEL_URL` / `CALIB_URL` fetch only `best.pt` and `best.calib.json`; mount the folder for the other files.
+
 ## Docker (CPU)
     docker build -t ai-image-detector .
     docker run -p 8501:8501 -v ./checkpoints:/app/checkpoints:ro \
