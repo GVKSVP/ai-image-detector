@@ -277,12 +277,14 @@ def fuse(cfg_path="configs/config.yaml", main_ckpt=None, split="val", sources=No
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model, ck = load_expert(ec["checkpoint"], device)
     ecache = Path(main_ckpt).with_suffix(f".{split}_expert_logits.npz")
-    if ecache.exists() and np.array_equal(np.load(ecache)["path"], d["path"]):
-        ze = np.load(ecache)["logit"]
+    stamp = np.array([str(Path(ec["checkpoint"]).resolve()), str(ck.get("epoch")), str(ck.get("val", {}).get("auc"))])
+    old = np.load(ecache) if ecache.exists() else None
+    if old is not None and "stamp" in old and np.array_equal(old["stamp"], stamp) and np.array_equal(old["path"], d["path"]):
+        ze = old["logit"]  # same images, same expert checkpoint
     else:
         print(f"expert on {len(d['path'])} images ...", flush=True)
         ze = expert_logits(model, ck["crop"], d["path"], d["condition"], device)
-        np.savez(ecache, logit=ze, path=d["path"])
+        np.savez(ecache, logit=ze, path=d["path"], stamp=stamp)
     y, zm = d["binary"].astype(int), d["logit"]
     X = np.stack([zm, ze], 1)
 
