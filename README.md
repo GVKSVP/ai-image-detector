@@ -4,7 +4,8 @@ Give it an image and it tells you:
 
 - **Real or AI-generated**, with the probability that it is AI-generated.
 - **Which generator** probably made it (8 classes, table below).
-- **Why**, in three ways: a **Grad-CAM** heatmap of the regions that drove the AI score, the image's **frequency (FFT) spectrum** (AI images often show grid or star patterns there), and a **metadata check** (camera EXIF, software tag, AI-tool hints in EXIF or PNG text, C2PA Content Credentials marker).
+- **Why**, in three ways: a **Grad-CAM** heatmap of the regions that drove the AI score, the image's **frequency (FFT) spectrum** (AI images often show grid or star patterns there), a **metadata check** (camera EXIF, XMP / IPTC digital source type, generation parameters in PNG text, C2PA Content Credentials), and a **survival test** (is the verdict the same after JPEG 50, resizing and blur?).
+- **How sure:** confidence is calibrated, scores in the unreliable middle range give **"Uncertain"**, and an AI image that matches no known generator family is called **"unknown"** generator instead of a forced guess. A strong AI declaration in the file's own metadata (C2PA / IPTC) overrides the pixels; camera EXIF never does.
 
 It is trained to keep working on images that were **JPEG- or WebP-compressed, resized, blurred, sharpened or noisy**, as happens on social media.
 
@@ -162,12 +163,33 @@ streamlit run app/streamlit_app.py    # UI:  http://localhost:8501
 
 - **Which model:** the `CHECKPOINT` environment variable if it is set. Otherwise `train.checkpoint` from `configs/config.yaml` (`checkpoints/v2/best.pt`) if that file exists, otherwise `checkpoints/best.pt`. Class names come from the checkpoint.
 - **UI → API:** the UI sends images to `API_URL` (default `http://127.0.0.1:8000`) and accepts JPG, PNG and WebP. Streamlit listens on all network interfaces by default; add `--server.address 127.0.0.1` to keep it on your machine.
-- **API:** `GET /health` returns `{"ok": true, "device": "cuda"}`. `POST /analyze` takes the image in the multipart field `file` (max 25 MB). It returns `verdict`, `prob_ai`, `likely_generator` (null for real images), `generator_probs` and `metadata`, plus `gradcam_png` and `spectrum_png` as base64 PNGs. Errors: 413 for files over 25 MB, 400 if the file is not a readable image.
+- **API:**
+  - `GET /health` returns `{"ok": true, "device": ..., "model": {"checkpoint", "epoch", "calibrated"}}`.
+  - `POST /analyze` takes the image in the multipart field `file` (max 25 MB). It returns `verdict` (`AI-generated`, `Real` or `Uncertain`), `prob_ai` (calibrated), `prob_ai_raw`, `prob_ai_final` (after metadata), `pixel_verdict`, `likely_generator` (null for real images, `unknown` when no known family fits), `generator_probs`, `basis` (`pixels` or `metadata+pixels`), `reasons` (plain-English lines), `metadata`, `image` (format, size, JPEG quality), `model`, `timings_ms` and `cached`.
+  - Options: `explain=true` (default) adds `gradcam_<fmt>` and `spectrum_<fmt>` (base64) and `stability` (P(AI) after each corruption, the survival test); `explain=false` is the fast path. `image_format=png` (default) or `jpeg` (much faster and smaller).
+  - `POST /analyze/batch` takes up to 16 files in the field `files` and scores them in one model pass (no explanation images).
+  - Repeated uploads are answered from a small cache (SHA-256 of the bytes). Errors: 413 for files over 25 MB, 400 if the file is not a readable image.
   ```bash
   curl -F "file=@photo.jpg" http://127.0.0.1:8000/analyze     # Windows PowerShell: curl.exe
   ```
 - The model judges the central square of the image: the short side is resized to 224 px, then the center is cropped. The Grad-CAM heatmap is drawn over that same square. The spectrum is computed on a 512 × 512 crop from the center of the image at its own resolution, because resizing would hide the fine periodic traces generators leave. Metadata is only a hint, because it is easy to strip or fake.
-- **Speed** (RTX 5060 Laptop GPU, fp16): the model itself takes 10–15 ms. A whole `/analyze` call (decoding once, model, Grad-CAM, spectrum, PNG encoding) takes 0.15–0.4 s for typical images and about 0.5–1 s for a 50-megapixel photo. The API runs one warm-up pass when it starts, so the first request is as fast as the rest. It uses under 2 GB of GPU memory.
+- **Speed** (RTX 5060 Laptop GPU, fp16, measured with the final model): a verdict (`explain=false`) takes 40–120 ms. With explanations and the survival test (`image_format=jpeg`), it takes 70–470 ms. Verdict and Grad-CAM come from one model pass. The UI shows the verdict first and the explanations after. `python -m src.benchmark` measures each step. The API runs one warm-up pass when it starts, so the first request is as fast as the rest. It uses under 2 GB of GPU memory.
+
+**Docker / Hugging Face Space:** see [deploy/README_DEPLOY.md](deploy/README_DEPLOY.md) (CPU and GPU images, `docker compose up --build`, one-port Space). Weights are never inside the image.
+
+## Results (stage-2 model, 5,000 images per test set)
+
+| Test set | Accuracy / AUC |
+|---|---|
+| OpenFake test: generators **never seen in training** (FLUX.2, GPT-Image-1.5/2, Midjourney 7, Sora 2, Veo 3, Nano Banana Pro...) | **0.889 / 0.971** (stage 1: 0.634 / 0.809) |
+| same, after JPEG 50 / resize ×0.25 | 0.906 / 0.980 · 0.883 / 0.959 |
+| OpenFake Reddit (in the wild) | 0.746 / 0.946 (70% of fakes flagged at 0.5) |
+| ArtiFact · CIFAKE | 0.920 / 0.970 · 0.963 / 0.994 |
+
+- Real photos wrongly flagged as AI: ImageNet 1.0%, DOCCI 9.8% (stage 1: 25%).
+- Unseen generators flagged as AI: GPT-Image-1.5 95%, Sora 2 97%, Z-Image-Turbo 84%, Nano Banana Pro 83%, FLUX.2-klein 67%, Midjourney 7 57%; weakest: Ideogram 2.0 44%, Recraft v3 33%.
+- Calibration: binary temperature 1.73 (the raw model is overconfident); expected calibration error on val 0.033 → 0.007.
+- `python -m src.report reports --calib checkpoints/v2/best.calib.json` writes the full benchmark card (per generator, per corruption, calibration, confusion).
 
 ## How it works
 
@@ -228,7 +250,8 @@ src/train.py            training (--init-from, --resume)
 src/evaluate.py         robustness, per-generator and confusion reports
 src/pipeline.py         unattended stage 2: downloads -> manifest -> training -> evaluation -> calibration
 src/calibrate.py        confidence calibration: temperatures, "Uncertain" band, "unknown generator" cutoff
-src/predictor.py        inference, Grad-CAM, FFT spectrum, metadata check
+src/predictor.py        inference, Grad-CAM, FFT spectrum, survival test, calibrated verdict + provenance
+src/benchmark.py        latency of each step
 src/provenance.py       file metadata: EXIF, XMP / IPTC source type, PNG generation parameters, C2PA claims
 api/main.py             FastAPI backend
 app/streamlit_app.py    Streamlit UI

@@ -1,13 +1,120 @@
-"""Streamlit frontend.  streamlit run app/streamlit_app.py  (start the API first)"""
+"""Streamlit frontend.  streamlit run app/streamlit_app.py  (start the API first)
+
+The verdict is asked for first with explain=false (one quick model pass) and shown at once. The Grad-CAM,
+spectrum and survival test come from a second request while the verdict is already on screen.
+"""
 import base64
 import io
 import os
+import re
 
 import requests
 import streamlit as st
 from PIL import Image
 
 API = os.getenv("API_URL", "http://127.0.0.1:8000")
+VERDICT_COLORS = {"AI-generated": "red", "Real": "green", "Uncertain": "orange"}
+GENERATOR_NAMES = {"stable_diffusion": "Stable Diffusion", "midjourney": "Midjourney",
+                   "openai": "OpenAI (DALL·E / GPT-Image)", "dalle": "DALL·E", "gan": "GAN",
+                   "other_diffusion": "Other diffusion model", "google": "Google (Imagen / Gemini)",
+                   "flux": "FLUX", "real": "Real photo"}
+CONDITION_NAMES = {"jpeg_50": "JPEG 50", "resize_0.5": "resize ×0.5", "blur_1.0": "blur", "webp_75": "WebP 75"}
+METADATA_FIELDS = {  # the main table; every other key is under "All metadata fields"
+    "camera": "Camera", "software": "Software", "c2pa_marker": "C2PA Content Credentials marker",
+    "source_type": "Digital source type", "generator_hint": "Generator named in the file",
+    "ai_software_hints": "AI software hints", "points_to": "Points to", "strength": "Evidence strength",
+}
+
+
+def plain(text) -> str:
+    """Escape Markdown, so text from the file's metadata shows as written (no links, images or colors)."""
+    return re.sub(r"([\\`*_{}\[\]()#+\-.!|<>~:$])", r"\\\1", str(text))
+
+
+def fmt(v) -> str:
+    """A metadata value as short text; new keys may hold lists or dicts."""
+    if v is None or v == [] or v == {}:
+        return "none found"
+    if isinstance(v, bool):
+        return "yes" if v else "no"
+    if isinstance(v, (list, tuple)):
+        return ", ".join(map(str, v))
+    if isinstance(v, dict):
+        return ", ".join(f"{k}: {fmt(x)}" for k, x in v.items())
+    return str(v)
+
+
+def ask(raw: bytes, name: str, **params) -> dict:
+    """POST the file to /analyze. On any failure show a clear error and stop the page."""
+    try:
+        r = requests.post(f"{API}/analyze", params=params, files={"file": (name, raw)}, timeout=120)
+    except requests.RequestException as e:
+        st.error(f"Cannot reach the detector API at {API} ({type(e).__name__}). Start it first: uvicorn api.main:app")
+        st.stop()
+    try:
+        body = r.json()
+    except ValueError:  # not a JSON body
+        body = None
+    if r.status_code != 200 or not isinstance(body, dict):
+        detail = body.get("detail") if isinstance(body, dict) else None
+        st.error(plain(detail or r.text or f"HTTP {r.status_code}"))
+        st.stop()
+    return body
+
+
+def show_verdict(res: dict):
+    md = res.get("metadata") or {}
+    if md.get("strength") == "strong" and md.get("points_to") == "ai":
+        c2 = md.get("c2pa") or {}
+        who = c2.get("claim_generator") or md.get("software") or GENERATOR_NAMES.get(md.get("generator_hint"))
+        how = "C2PA" if c2.get("declares_ai") else "IPTC source type" if md.get("source_type") else "file metadata"
+        st.error(f"**File declares AI origin{': ' + plain(who) if who else ''}** ({how}, unverified)")
+    verdict = res["verdict"]
+    st.markdown(f"## :{VERDICT_COLORS.get(verdict, 'gray')}[{verdict}]")
+    st.metric("Probability AI-generated", f"{res.get('prob_ai_final', res['prob_ai']):.1%}")
+    if verdict == "Uncertain":
+        st.warning("The score is in the range where this model is not reliable either way.")
+    if res.get("basis") == "metadata+pixels":
+        st.info(f"This verdict comes from the file's own declaration in its metadata. "
+                f"The pixels alone say {res.get('pixel_verdict')} ({res['prob_ai']:.0%} AI).")
+    gen = res.get("likely_generator")
+    if gen == "unknown":
+        st.markdown("**Most likely generator:** unknown")
+        st.caption("No generator family the model knows fits well: it may be a newer or unseen generator.")
+    elif gen:
+        st.markdown(f"**Most likely generator:** {plain(GENERATOR_NAMES.get(gen, gen))}")
+    if res.get("reasons"):
+        st.markdown("\n".join(f"- {plain(r)}" for r in res["reasons"]))
+    if md.get("camera"):
+        st.caption(f"Camera EXIF: {plain(md['camera'])}. Weak evidence: EXIF is easy to copy onto any file.")
+    st.bar_chart(res["generator_probs"])
+
+
+def show_explanations(ex: dict):
+    fmt_ = "jpeg" if "gradcam_jpeg" in ex else "png"
+    e1, e2 = st.columns(2)
+    e1.image(base64.b64decode(ex[f"gradcam_{fmt_}"]), width="stretch",
+             caption="Grad-CAM: regions that drove the AI score (the center crop the model sees)")
+    e2.image(base64.b64decode(ex[f"spectrum_{fmt_}"]), width="stretch",
+             caption="Frequency spectrum: AI images often show grid/star patterns")
+    if ex.get("stability"):
+        line = next((r for r in ex.get("reasons", []) if r.startswith("Survival test")), "Survival test")
+        scores = " · ".join(f"{CONDITION_NAMES.get(c, c)} {p:.0%}" for c, p in ex["stability"].items())
+        st.caption(f"{plain(line)}  \nP(AI) after re-encoding: {plain(scores)}")
+
+
+def show_metadata(md: dict):
+    st.subheader("Metadata check")
+    if md.get("evidence"):
+        st.markdown("\n".join(f"- {plain(e)}" for e in md["evidence"]))
+    rows = [{"Field": label, "Value": plain(fmt(md.get(key)))} for key, label in METADATA_FIELDS.items() if key in md]
+    if rows:
+        st.table(rows)
+    with st.expander("All metadata fields"):
+        st.json(md)
+    if md.get("note"):
+        st.caption(plain(md["note"]))
+
 
 st.set_page_config(page_title="AI Image Detector", layout="wide")
 st.title("AI vs Real Image Detector")
@@ -16,24 +123,11 @@ st.caption("Detects AI-generated images, guesses the generator, and explains why
 up = st.file_uploader("Upload an image", type=["jpg", "jpeg", "png", "webp"])
 if up:
     raw = up.getvalue()
-    try:
-        with st.spinner("Analyzing..."):
-            r = requests.post(f"{API}/analyze", files={"file": (up.name, raw)}, timeout=120)
-    except requests.RequestException as e:
-        st.error(f"Cannot reach the detector API at {API} ({type(e).__name__}). "
-                 "Start it first: uvicorn api.main:app")
-        st.stop()
-    if r.status_code != 200:
-        try:
-            msg = r.json().get("detail", r.text)
-        except ValueError:  # not a JSON error body
-            msg = r.text or f"HTTP {r.status_code}"
-        st.error(msg)
-        st.stop()
-    res = r.json()
-
-    p = res["prob_ai"]
     c1, c2 = st.columns([1, 1])
+    with c2:  # the verdict first: one quick model pass
+        with st.spinner("Analyzing..."):
+            res = ask(raw, up.name, explain="false")
+        show_verdict(res)
     with c1:
         preview = Image.open(io.BytesIO(raw))
         preview.draft("RGB", (1600, 1600))  # huge JPEG photos: decode at reduced size (much faster)
@@ -41,27 +135,15 @@ if up:
         if preview.mode not in ("RGB", "RGBA", "L"):
             preview = preview.convert("RGB")
         st.image(preview, caption="Uploaded image", width="stretch")
-    with c2:
-        color = "red" if p >= 0.5 else "green"
-        st.markdown(f"## :{color}[{res['verdict']}]")
-        st.metric("Probability AI-generated", f"{p:.1%}")
-        if res["likely_generator"]:
-            st.markdown(f"**Most likely generator:** `{res['likely_generator']}`")
-        st.bar_chart(res["generator_probs"])
 
     st.subheader("Why? Explainability")
-    e1, e2 = st.columns(2)
-    e1.image(base64.b64decode(res["gradcam_png"]), caption="Grad-CAM: regions that drove the AI score",
-             width="stretch")
-    e2.image(base64.b64decode(res["spectrum_png"]), caption="Frequency spectrum: AI images often show grid/star patterns",
-             width="stretch")
+    with st.spinner("Computing Grad-CAM, spectrum and survival test..."):
+        ex = ask(raw, up.name, explain="true", image_format="jpeg")
+    show_explanations(ex)
+    show_metadata(res.get("metadata") or {})
 
-    st.subheader("Metadata check")
-    md = res["metadata"]
-    st.write({
-        "Camera": md["camera"] or "none found",
-        "Software": md["software"] or "none found",
-        "C2PA Content Credentials marker": md["c2pa_marker"],
-        "AI software hints": md["ai_software_hints"] or "none",
-    })
-    st.caption(md["note"])
+    times = [f"{label} {r['timings_ms']['total']:.0f} ms" + (" (cached)" if r.get("cached") else "")
+             for label, r in (("verdict", res), ("explanations", ex)) if "total" in r.get("timings_ms", {})]
+    model = res.get("model") or {}
+    st.caption(f"Server time: {', '.join(times) or 'n/a'} · model {plain(model.get('checkpoint', '?'))}, "
+               f"epoch {model.get('epoch', '?')}" + (", calibrated" if model.get("calibrated") else ""))

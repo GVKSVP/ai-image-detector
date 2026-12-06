@@ -1,0 +1,45 @@
+# docker compose up --build        then open http://localhost:8501
+# The model is read from ./checkpoints/v2/best.pt (where training saves it), with best.calib.json beside it if you have one.
+# For the GPU image: build with  dockerfile: Dockerfile.gpu  and add the `deploy.resources` block below.
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      MODE: api
+      CHECKPOINT: /app/checkpoints/v2/best.pt
+      DEVICE: cpu
+      # MODEL_URL: https://huggingface.co/<user>/<model-repo>/resolve/main/best.pt   (needs a writable volume)
+    volumes:
+      - ./checkpoints:/app/checkpoints:ro
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    # GPU (with Dockerfile.gpu and DEVICE: cuda):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      MODE: app
+      API_URL: http://api:8000
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "8501:8501"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped

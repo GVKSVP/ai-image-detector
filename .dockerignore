@@ -1,0 +1,24 @@
+# Never send these into an image: data, model weights, reports, environments, git history.
+.git
+.gitignore
+.venv
+venv
+data
+checkpoints
+reports
+tests
+**/__pycache__
+*.pyc
+*.pt
+*.pth
+*.npz
+*.ckpt
+*.safetensors
+*.log
+*.tmp
+.claude
+CLAUDE.md
+PROJECT_LOG.md
+.pytest_cache
+.env
+.env.*
