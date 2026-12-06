@@ -15,11 +15,12 @@ data:
   openfake: "data/raw/openfake"        # OpenFake core/train 34 of 608 shards + the stage-3 Rapidata / CommunityForensics fakes
   openfake_test: "data/raw/openfake_test"      # OpenFake core/test: held-out generators (test only)
   openfake_reddit: "data/raw/openfake_reddit"  # OpenFake reddit/test: in-the-wild images (test only)
+  feedback: "data/raw/feedback"        # images corrected in the app ("Wrong?" buttons): feedback/train/<real|generator>/
   own_test: "data/raw/own_test"        # YOUR images: own_test/{real,midjourney,dalle,stable_diffusion,...}/
   manifest: "data/manifest_v3.csv"    # stage 2's data/manifest.csv stays as it was
   val_percent: 5                       # used where a dataset has no val split
   # Sampling weight per source (CIFAKE is 32x32 so weighted low; OpenFake has the modern generators, so high)
-  source_weights: {cifake: 0.3, genimage: 1.0, artifact: 1.0, kaggle: 1.0, openfake: 2.0}
+  source_weights: {cifake: 0.3, genimage: 1.0, artifact: 1.0, kaggle: 1.0, openfake: 2.0, feedback: 1.0}
 
 # ---- Model ----
 model:

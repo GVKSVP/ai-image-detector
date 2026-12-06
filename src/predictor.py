@@ -7,6 +7,16 @@ Speed:
 - Work that doesn't need the model (metadata, spectrum, corrupted copies, image encoding) runs in a
   small thread pool while the model runs.
 - Requests run one at a time on a long-lived inference thread (see _on_inference_thread).
+
+Whole-image scan (scan=True, the default when the calibration file has a "scan" section): the model
+also looks at the mirror image and a 3x3 grid of tiles (src.data.scan_views), all in the same batch; the
+verdict is the mean logit of the 11 views, calibrated separately. On the stage-2 test sets it catches
+more AI images at the same false-alarm rate than the center crop alone (PROJECT_LOG, 2026-12-06).
+The tiles' own scores make the "AI map".
+
+Second expert (src.expert): if the calibration file has an "expert" section with "use": true (it beat the
+scan alone on val) and its checkpoint exists, a native-resolution noise model scores 5 crops and a fitted
+logistic regression combines it with the scan's mean logit. Only with the scan, which it was fitted on.
 """
 import base64
 import contextlib
@@ -29,8 +39,9 @@ from PIL import Image, UnidentifiedImageError
 from torchvision import transforms as T
 
 from src import provenance
+from src.fingerprints import FingerprintBank
 from src.augment import TEST_CONDITIONS, jpeg_quality
-from src.data import build_transforms, open_rgb
+from src.data import build_transforms, open_rgb, scan_boxes, scan_views
 from src.model import load_detector
 
 log = logging.getLogger(__name__)
@@ -47,6 +58,8 @@ GENERATOR_NAMES = {"stable_diffusion": "Stable Diffusion", "midjourney": "Midjou
 # Encodings for the explanation images. PNG is the default so existing API clients keep working;
 # JPEG q90 encodes ~20x faster and is 4-5x smaller (the 512x512 spectrum is noise-like, so PNG barely
 # compresses it), and looks the same for these visualizations.
+TILE_NAMES = ("top-left", "top", "top-right", "left", "center", "right", "bottom-left", "bottom", "bottom-right")
+SCAN_VIEWS = 11  # center, mirror, 9 tiles
 IMAGE_FORMATS = {"png": {"format": "PNG"}, "jpeg": {"format": "JPEG", "quality": 90}}
 
 
@@ -102,6 +115,11 @@ def load_calibration(ckpt_path, ck):
     if not valid:
         log.warning("ignoring %s: invalid temperature, threshold or band", path.name)
         return None
+    sc = c.get("scan")
+    if sc is not None and not (sc.get("binary_temperature", 0) > 0 and sc.get("generator_temperature", 0) > 0
+                               and sc.get("views") == SCAN_VIEWS):
+        log.warning("ignoring the scan section of %s: invalid", path.name)
+        c.pop("scan")
     return c
 
 
@@ -161,6 +179,33 @@ def stability_reason(verdict: str, cond_verdicts: dict) -> str:
     parts = [f"{v} after {_join(name[c] for c in changed if changed[c] == v)}" for v in dict.fromkeys(changed.values())]
     held = [name[c] for c in cond_verdicts if c not in changed]
     return f"Survival test: the verdict changes to {_join(parts)}" + (f"; it holds after {_join(held)}." if held else ".")
+
+
+def scan_reason(tiles: list, verdict: str) -> str:
+    """One line on the 3x3 tiles: does the whole image agree, or does one part stand out?"""
+    hi, lo = max(range(9), key=tiles.__getitem__), min(range(9), key=tiles.__getitem__)
+    line = f"Whole-image scan (center, mirror and 9 tiles): the tiles score {tiles[lo]:.0%} to {tiles[hi]:.0%} AI"
+    if tiles[hi] - tiles[lo] < 0.5:
+        return line + ", so the image looks the same throughout."
+    part = TILE_NAMES[hi] if verdict != "Real" else TILE_NAMES[lo]
+    return line + (f"; the {TILE_NAMES[hi]} part looks most AI-like (see the AI map): it may be edited or composited."
+                   if verdict != "AI-generated" else f"; the {part} part looks most AI-like.")
+
+
+def ai_map(img: Image.Image, tiles: list, max_side: int = 768) -> Image.Image:
+    """The image tinted green (real) to red (AI) by the tiles that cover each pixel (overlaps averaged)."""
+    small = img.copy()
+    small.thumbnail((max_side, max_side))
+    k = small.width / img.width
+    acc, cnt = np.zeros((small.height, small.width), np.float32), np.zeros((small.height, small.width), np.float32)
+    for (l, t, r, b), p in zip(scan_boxes(*img.size), tiles):
+        acc[round(t * k):round(b * k), round(l * k):round(r * k)] += p
+        cnt[round(t * k):round(b * k), round(l * k):round(r * k)] += 1
+    p = np.where(cnt > 0, acc / np.maximum(cnt, 1), np.nan)
+    color = np.stack([np.clip(2 * p, 0, 1), np.clip(2 * (1 - p), 0, 1), np.zeros_like(p)], -1) * 255
+    base = np.asarray(small, np.float32)
+    out = np.where(np.isnan(p)[..., None], base, 0.55 * base + 0.45 * np.nan_to_num(color))
+    return Image.fromarray(np.uint8(out))
 
 
 def image_facts(raw: bytes) -> dict:
@@ -243,11 +288,21 @@ class Predictor:
         self.target = bb.blocks[-1].norm1 if self.is_vit else list(bb.children())[-3]
         self.prefix = getattr(bb, "num_prefix_tokens", 1)
         self.calib = load_calibration(ckpt_path, ck)
+        self.scan_calib = (self.calib or {}).get("scan")  # the whole-image scan needs its own calibration
         self.info = {"checkpoint": _shown_path(ckpt_path), "epoch": ck.get("epoch"),
-                     "calibrated": self.calib is not None}
+                     "calibrated": self.calib is not None, "scan_available": self.scan_calib is not None}
         self.lock = threading.Lock()  # one model call at a time: the Grad-CAM hook sits on the shared model
         self.runner = ThreadPoolExecutor(1, thread_name_prefix="inference")  # see _on_inference_thread
         self.pool = ThreadPoolExecutor(workers, thread_name_prefix="predictor")  # long-lived helper threads
+        self.expert, self.expert_fit = None, None
+        ex = (self.calib or {}).get("expert") or {}
+        if self.scan_calib is not None and ex.get("use") and Path(ex.get("checkpoint", "")).exists():
+            from src.expert import load_expert
+            self.expert, eck = load_expert(ex["checkpoint"], self.device)
+            self.expert_fit = {**ex, "crop": eck["crop"]}
+        self.info["expert"] = self.expert is not None
+        self.bank = FingerprintBank(self.embed, ckpt_path)  # custom generators learned from examples
+        self.bank.reload()
 
     def warmup(self):
         """Run every step once (kernels, thread pool, codecs), so the first real request is fast."""
@@ -266,16 +321,39 @@ class Predictor:
         v = self.view(img)
         return v, self.tf(v)
 
+    def _inputs(self, img, scan):
+        """Input tensors for one image: the center crop, or with scan all 11 views (center crop first)."""
+        return [self.tf(v) for v in scan_views(img, self.size)] if scan else [self._prep(img)[1]]
+
+    def _use_scan(self, scan):
+        return self.scan_calib is not None and (scan is None or bool(scan))
+
+    def _expert_inputs(self, img):
+        from src.expert import expert_views
+        return torch.stack(expert_views(img, self.expert_fit["crop"]))
+
+    def _combine(self, lb_mean, expert_x):
+        """Scan mean logits (n,) + the expert's crops (n, 5, 3, c, c) -> the combined logits and the expert's own."""
+        amp = torch.autocast("cuda", dtype=torch.float16) if self.amp else contextlib.nullcontext()
+        with self.lock, torch.inference_mode(), amp:
+            ze = self.expert(expert_x.flatten(0, 1).to(self.device)).float().view(len(expert_x), -1).mean(1)
+        (w_main, w_exp), b = self.expert_fit["weights"], self.expert_fit["bias"]
+        return w_main * lb_mean + w_exp * ze.to(lb_mean.device) + b, ze
+
+    def _run(self, x):  # the model's forward pass, also returning the features both heads read (fingerprints)
+        f = self.model.backbone(x)
+        return self.model.binary_head(f).squeeze(1), self.model.gen_head(f), f
+
     def _forward(self, x, cam=False):
-        """Binary and generator logits for a batch. With cam=True also the Grad-CAM map of image 0's AI
-        logit, from the same pass, with the same math as pytorch-grad-cam's GradCAM on the same layer."""
+        """Binary and generator logits and features for a batch. With cam=True also the Grad-CAM map of
+        image 0's AI logit, from the same pass, with the same math as pytorch-grad-cam's GradCAM."""
         x = x.to(self.device)
         amp = torch.autocast("cuda", dtype=torch.float16) if self.amp else contextlib.nullcontext()
         with self.lock:
             if not cam:
                 with torch.inference_mode(), amp:
-                    lb, lg = self.model(x)
-                return lb.float(), lg.float(), None
+                    lb, lg, f = self._run(x)
+                return lb.float(), lg.float(), None, f.float()
             acts = []
 
             def start_graph(module, inputs, out):
@@ -287,7 +365,7 @@ class Predictor:
             handle = self.target.register_forward_hook(start_graph)
             try:
                 with torch.enable_grad(), amp:
-                    lb, lg = self.model(x)
+                    lb, lg, f = self._run(x)
             finally:
                 handle.remove()  # nothing stays attached, so nothing is kept between calls
             grad, = torch.autograd.grad(lb[0], acts[0])
@@ -298,22 +376,52 @@ class Predictor:
         m = torch.relu((w * a).sum(1))[0].cpu().numpy()
         # scale_cam_image per layer (min-max, resize to the input), then again after the layer average
         m = _minmax(np.maximum(cv2.resize(np.float32(_minmax(m)), (x.shape[-1], x.shape[-2])), 0))
-        return lb.detach().float(), lg.detach().float(), m
+        return lb.detach().float(), lg.detach().float(), m, f.detach().float()
 
-    def _scores(self, lb, lg):
-        """Raw and calibrated P(AI), and calibrated generator probabilities, per image."""
-        c = self.calib or {}
+    def _scores(self, lb, lg, c=None):
+        """Raw and calibrated P(AI), and calibrated generator probabilities, per image. c: the calibration
+        to use (the scan section for averaged scan logits); default the center-crop one."""
+        c = c if c is not None else (self.calib or {})
         p_raw = torch.sigmoid(lb).tolist()
         p = torch.sigmoid(lb / c.get("binary_temperature", 1.0)).tolist()
         g = torch.softmax(lg / c.get("generator_temperature", 1.0), 1).tolist()
         return p_raw, p, [dict(zip(self.generators, row)) for row in g]
 
-    def _verdict(self, p_raw, p, gens, meta, facts):
+    @_on_inference_thread
+    def embed(self, raws: list) -> np.ndarray:
+        """Fingerprints (backbone features) of image files, as used by the custom-generator bank."""
+        out = []
+        for i in range(0, len(raws), 32):
+            xs = list(self.pool.map(lambda r: self._prep(open_rgb(io.BytesIO(r)))[1], raws[i:i + 32]))
+            out.append(self._forward(torch.stack(xs))[3].cpu().numpy())
+        return np.concatenate(out) if out else np.zeros((0, 0), np.float32)
+
+    def _custom(self, out: dict, feature):
+        """Custom generators (fingerprint bank): a match names the generator; it turns an Uncertain pixel
+        verdict into AI-generated, but never overrules a Real one (it only adds a reason then)."""
+        m = self.bank.match(feature.cpu().numpy())
+        if m is None:
+            return
+        out["custom_generator"] = m
+        if not m["match"]:
+            return
+        line = (f"Fingerprint: it closely matches your examples of '{m['name']}' "
+                f"(similarity {m['similarity']:.2f}, cutoff {m['threshold']:.2f}).")
+        if out["verdict"] == "Uncertain" and out["basis"] == "pixels":
+            out.update(verdict="AI-generated", basis="fingerprint+pixels", likely_generator=m["name"])
+        elif out["verdict"] == "AI-generated":
+            out["likely_generator"] = m["name"]
+        else:
+            line += " The pixels say real, so the verdict stays; treat it as a hint."
+        out["reasons"].insert(0, line)
+
+    def _verdict(self, p_raw, p, gens, meta, facts, calib=None):
         """Pixel verdict (calibrated), then fused with the file's own provenance metadata."""
-        d = pixel_decision(p, gens, self.calib)
-        fused = provenance.fuse(p, gens, meta, (self.calib or {}).get("threshold", 0.5),
+        calib = calib if calib is not None else self.calib
+        d = pixel_decision(p, gens, calib)
+        fused = provenance.fuse(p, gens, meta, (calib or {}).get("threshold", 0.5),
                                 pixel_verdict=d["verdict"], pixel_generator=d["likely_generator"])
-        pixel = pixel_reasons(p, d, self.calib, facts)
+        pixel = pixel_reasons(p, d, calib, facts)
         reasons = pixel + fused["reasons"] if fused["basis"] == "pixels" else fused["reasons"] + pixel
         return {
             "verdict": fused["verdict"],
@@ -331,10 +439,15 @@ class Predictor:
         }
 
     @_on_inference_thread
-    def predict(self, raw: bytes, img: Image.Image = None, explain=False, image_format="png"):
+    def predict(self, raw: bytes, img: Image.Image = None, explain=False, image_format="png", scan=None):
         """Everything the API returns for one file. explain=True adds the Grad-CAM and spectrum images
         (base64, keys gradcam_<format> / spectrum_<format>) and the survival test, in the same model pass.
-        raw: the file bytes. img: the decoded image, if the caller has it."""
+        raw: the file bytes. img: the decoded image, if the caller has it.
+        scan: whole-image scan (None = whenever its calibration exists); adds "scan" (tile scores) and,
+        with explain, the AI map image (ai_map_<format>)."""
+        scan = self._use_scan(scan)
+        k = SCAN_VIEWS if scan else 1
+        calib = self.scan_calib if scan else self.calib
         t0 = time.perf_counter()
         times = {}
         meta_job = self.pool.submit(_timed, lambda: (provenance.inspect(raw), image_facts(raw)))
@@ -343,39 +456,74 @@ class Predictor:
         times["decode"] = _ms(t0)
         t = time.perf_counter()
         if explain:  # the corrupted copies first: the model pass waits for them, the spectrum can finish later
-            variant_jobs = [self.pool.submit(lambda c=c: self._prep(TEST_CONDITIONS[c](img))[1])
+            variant_jobs = [self.pool.submit(lambda c=c: self._inputs(TEST_CONDITIONS[c](img), scan))
                             for c in STABILITY_CONDITIONS]
             spec_job = self.pool.submit(_timed, lambda: encode_image(spectrum(img), image_format))
-        view, x = self._prep(img)
-        x = torch.stack([x] + ([j.result() for j in variant_jobs] if explain else []))
+        use_expert = scan and self.expert is not None
+        if use_expert:  # its crops of the clean image and of each corrupted copy, prepared in parallel
+            imgs_job = [self.pool.submit(self._expert_inputs, img)] +                 ([self.pool.submit(lambda c=c: self._expert_inputs(TEST_CONDITIONS[c](img))) for c in STABILITY_CONDITIONS]
+                 if explain else [])
+        view = self.view(img)
+        x = torch.stack(self._inputs(img, scan) + ([t for j in variant_jobs for t in j.result()] if explain else []))
         times["prepare"] = _ms(t)
         t = time.perf_counter()
-        lb, lg, cam = self._forward(x, cam=explain)
-        p_raw, p, gens = self._scores(lb, lg)
+        lb, lg, cam, feats = self._forward(x, cam=explain)  # image 0 = the center crop (Grad-CAM, fingerprint)
+        tiles = torch.sigmoid(lb[2:SCAN_VIEWS] / (self.calib or {}).get("binary_temperature", 1.0)).tolist() if scan else None
+        lb, lg = lb.view(-1, k).mean(1), lg.view(-1, k, lg.shape[-1]).mean(1)  # mean logit per image
+        if use_expert:
+            fused, ze = self._combine(lb, torch.stack([j.result() for j in imgs_job]))
+            calib = {**calib, "binary_temperature": 1.0, "uncertain_band": self.expert_fit["uncertain_band"]}
+            lb_main, lb = lb, fused  # the combination is already calibrated (logistic regression)
+        p_raw, p, gens = self._scores(lb, lg, calib)
+        if use_expert:
+            p_raw = torch.sigmoid(lb_main).tolist()
         times["model"] = _ms(t)
         (meta, facts), times["metadata"] = meta_job.result()
-        out = self._verdict(p_raw[0], p[0], gens[0], meta, facts)
+        out = self._verdict(p_raw[0], p[0], gens[0], meta, facts, calib)
+        self._custom(out, feats[0])
+        out["model"]["scan"] = scan
+        if scan:
+            out["scan"] = {"views": SCAN_VIEWS, "tile_names": list(TILE_NAMES), "tiles": tiles}
+            out["reasons"].append(scan_reason(tiles, out["pixel_verdict"]))
+        if use_expert:
+            pe = float(torch.sigmoid(ze[0]))
+            out["expert"] = {"prob_ai_uncalibrated": pe}
+            out["reasons"].append(f"Noise expert (native-resolution model): {pe:.0%} AI on its own; "
+                                  "the verdict combines it with the main model.")
         if explain:
             t = time.perf_counter()
             out[f"gradcam_{image_format}"] = encode_image(overlay(view, cam), image_format)
             times["heatmap"] = _ms(t)
+            if scan:
+                out[f"ai_map_{image_format}"] = encode_image(ai_map(img, tiles), image_format)
+                times["ai_map"] = _ms(t) - times["heatmap"]
             out[f"spectrum_{image_format}"], times["spectrum"] = spec_job.result()
             out["stability"] = dict(zip(STABILITY_CONDITIONS, p[1:]))
-            cond_verdicts = {c: pixel_decision(pc, gc, self.calib)["verdict"]
+            cond_verdicts = {c: pixel_decision(pc, gc, calib)["verdict"]
                              for c, pc, gc in zip(STABILITY_CONDITIONS, p[1:], gens[1:])}
             out["reasons"].append(stability_reason(out["pixel_verdict"], cond_verdicts))
         out["timings_ms"] = {**times, "total": _ms(t0)}
         return out
 
     @_on_inference_thread
-    def predict_batch(self, raws: list) -> list:
-        """Verdicts for several files with ONE batched model pass (no explanation images). A file that
+    def predict_batch(self, raws: list, scan=None) -> list:
+        """Verdicts for several files with batched model passes (no explanation images). A file that
         can't be read gets {"error": message} in its place."""
+        scan = self._use_scan(scan)
+        k = SCAN_VIEWS if scan else 1
+        calib = self.scan_calib if scan else self.calib
         metas = [self.pool.submit(lambda r=r: (provenance.inspect(r), image_facts(r))) for r in raws]
+
+        use_expert = scan and self.expert is not None
+        ex_in = {}
 
         def prep(raw):
             try:
-                return self._prep(open_rgb(io.BytesIO(raw)))[1]
+                img = open_rgb(io.BytesIO(raw))
+                x = torch.stack(self._inputs(img, scan))
+                if use_expert:
+                    ex_in[id(x)] = self._expert_inputs(img)
+                return x
             except Exception as e:
                 return e
 
@@ -383,7 +531,22 @@ class Predictor:
         ok = [i for i, x in enumerate(xs) if isinstance(x, torch.Tensor)]
         out = [{"error": describe_error(x)} if isinstance(x, Exception) else None for x in xs]
         if ok:
-            p_raw, p, gens = self._scores(*self._forward(torch.stack([xs[i] for i in ok]))[:2])
-            for k, i in enumerate(ok):
-                out[i] = self._verdict(p_raw[k], p[k], gens[k], *metas[i].result())
+            x = torch.cat([xs[i] for i in ok])
+            parts = [self._forward(x[j:j + 128]) for j in range(0, len(x), 128)]  # bounded GPU memory
+            lb, lg, feats = (torch.cat([q[n] for q in parts]) for n in (0, 1, 3))
+            tiles = torch.sigmoid(lb.view(-1, k)[:, 2:] / (self.calib or {}).get("binary_temperature", 1.0)).tolist()
+            lb_mean, lg_mean = lb.view(-1, k).mean(1), lg.view(-1, k, lg.shape[-1]).mean(1)
+            if use_expert:
+                fused, _ = self._combine(lb_mean, torch.stack([ex_in[id(xs[i])] for i in ok]))
+                calib = {**calib, "binary_temperature": 1.0, "uncertain_band": self.expert_fit["uncertain_band"]}
+                p_raw, p, gens = self._scores(fused, lg_mean, calib)
+                p_raw = torch.sigmoid(lb_mean).tolist()
+            else:
+                p_raw, p, gens = self._scores(lb_mean, lg_mean, calib)
+            for n, i in enumerate(ok):
+                out[i] = self._verdict(p_raw[n], p[n], gens[n], *metas[i].result(), calib)
+                self._custom(out[i], feats[n * k])  # the center crop's features
+                out[i]["model"]["scan"] = scan
+                if scan:
+                    out[i]["scan"] = {"views": SCAN_VIEWS, "tile_names": list(TILE_NAMES), "tiles": tiles[n]}
         return out

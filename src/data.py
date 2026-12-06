@@ -24,6 +24,27 @@ def open_rgb(src) -> Image.Image:
     return img.convert("RGB")
 
 
+# Whole-image scan: besides the center crop, the model looks at its mirror image and a 3x3 grid of
+# overlapping square tiles, each about 45% of the image's area (the scale of the training crops,
+# RandomResizedCrop 0.4-1.0), so the edges and corners count too. Verdict = the mean logit of the views.
+SCAN_GRID, SCAN_AREA = 3, 0.45
+
+
+def scan_boxes(w: int, h: int, n: int = SCAN_GRID, area: float = SCAN_AREA) -> list:
+    """(left, top, right, bottom) of the n x n grid tiles, row by row."""
+    c = int(min(w, h, (area * w * h) ** 0.5))
+    xs = [round(i * (w - c) / (n - 1)) for i in range(n)]
+    ys = [round(i * (h - c) / (n - 1)) for i in range(n)]
+    return [(x, y, x + c, y + c) for y in ys for x in xs]
+
+
+def scan_views(img: Image.Image, size: int) -> list:
+    """[center crop, its mirror, 9 grid tiles], each size x size. View 0 is exactly the normal center crop."""
+    center = T.CenterCrop(size)(T.Resize(size)(img))
+    return [center, center.transpose(Image.FLIP_LEFT_RIGHT)] + \
+        [img.crop(b).resize((size, size), Image.BICUBIC) for b in scan_boxes(*img.size)]
+
+
 def build_transforms(image_size, mean, std, train, robust_p=0.7):
     norm = [T.ToTensor(), T.Normalize(mean, std)]
     if train:

@@ -4,8 +4,10 @@ Give it an image and it tells you:
 
 - **Real or AI-generated**, with the probability that it is AI-generated.
 - **Which generator** probably made it (8 classes, table below).
-- **Why**, in three ways: a **Grad-CAM** heatmap of the regions that drove the AI score, the image's **frequency (FFT) spectrum** (AI images often show grid or star patterns there), a **metadata check** (camera EXIF, XMP / IPTC digital source type, generation parameters in PNG text, C2PA Content Credentials), and a **survival test** (is the verdict the same after JPEG 50, resizing and blur?).
+- **Where:** a **whole-image scan** looks at the center, its mirror image and a 3 × 3 grid of tiles, and the **AI map** colors each part of the picture from green (real) to red (AI), so an edited or pasted-in region stands out.
+- **Why**, in several ways: a **Grad-CAM** heatmap of the regions that drove the AI score, the image's **frequency (FFT) spectrum** (AI images often show grid or star patterns there), a **metadata check** (camera EXIF, XMP / IPTC digital source type, generation parameters in PNG text, C2PA Content Credentials), and a **survival test** (is the verdict the same after JPEG 50, resizing and blur?).
 - **How sure:** confidence is calibrated, scores in the unreliable middle range give **"Uncertain"**, and an AI image that matches no known generator family is called **"unknown"** generator instead of a forced guess. A strong AI declaration in the file's own metadata (C2PA / IPTC) overrides the pixels; camera EXIF never does.
+- **Learns from you:** teach it a **new generator from ~20 example images** without retraining (fingerprints), and send **corrections** ("this verdict is wrong") that the next training run learns from.
 
 It is trained to keep working on images that were **JPEG- or WebP-compressed, resized, blurred, sharpened or noisy**, as happens on social media.
 
@@ -151,6 +153,40 @@ python -m src.calibrate configs/config.yaml checkpoints/v2/best.pt --refit      
 - **"Uncertain" band** around 0.5: the widest band that holds at most 6% of val images while accuracy inside it stays below 80%, i.e. where the model is close to a coin flip.
 - **"Unknown generator"** cutoff: if the best AI family (renormalized over the 7 AI classes) is below a cutoff that keeps 95% of correct attributions, the generator is reported as unknown instead of a wrong family name.
 - The JSON stores the checkpoint's epoch and val AUC. The app uses it only for that exact checkpoint.
+- `--scan` does the same for the whole-image scan (below) and stores it in the same JSON under `"scan"`. Averaging 11 views makes the scores less extreme, so the scan needs its own temperatures and band. Run the plain fit first.
+
+### Whole-image scan and AI map
+
+The model was trained on crops covering 40–100% of the image, but a single center crop ignores the edges. The scan scores 11 views in one batch (the center crop, its mirror image and a 3 × 3 grid of overlapping square tiles, each about 45% of the image area) and averages their logits. Measured on the stage-2 model, calibrated on val only:
+
+| | center crop | whole-image scan |
+|---|---|---|
+| val AUC (10,000 images, half corrupted) | 0.979 | **0.984** |
+| test AUC: OpenFake test · Reddit | 0.967 · 0.945 | **0.972 · 0.961** |
+| real photos flagged as AI: OpenFake test · Reddit | 4.3% · 5.1% | **2.7% · 2.3%** |
+| AI caught when 3% of reals are flagged: OpenFake test · Reddit · ArtiFact | 0.767 · 0.669 · 0.895 | **0.821 · 0.691 · 0.910** |
+
+It is a little more cautious at the default threshold: on Reddit, accuracy at 0.5 goes from 0.751 to 0.732, because it flags fewer of both reals and fakes. The 9 tile scores are returned as `scan.tiles` and drawn as the AI map. The scan is on by default when the calibration has a `"scan"` section; `scan=false` uses the center crop only (faster on a CPU).
+
+### Teach it a new generator (fingerprints)
+
+Put 10–50 images of one generator in `data/custom_generators/<name>/` and call `POST /generators/reload` (or restart the API). Each image becomes a fingerprint: the 768-number description of it that both heads read. An upload matches when its fingerprint is close enough to that generator's average. The cutoff is the stricter of two rules: it keeps 90% of the examples themselves (each left out in turn), and at most 1% of reference images (real photos + known generators, `python -m src.fingerprints build-refs`) may pass it. A match names the generator and turns an "Uncertain" verdict into "AI-generated". It never overrules "Real"; then it is only reported as a hint.
+
+Simulated with 20 examples of a generator the model never saw, tested on 200 other images of it (stage-2 model): FLUX.2-klein caught 65% → 74%, Midjourney 7 47% → 55%, Z-Image-Turbo 84% → 87%; others unchanged. The generator is named correctly for 10% (Veo 3) to 88% (Illustrious) of its images. About 1% of real photos are called AI, the same as without fingerprints.
+
+### Corrections
+
+The UI has "Is this verdict wrong? Tell the model" under each result, and the API has `POST /feedback` (fields `file`, `label` = `real` or `ai`, optional `generator`). The image is saved under `data/raw/feedback/train/<real | class | fake>/` (the same image relabeled replaces its old copy). `src/build_manifest.py` picks the folder up as the source `feedback`, so the next training run learns from it.
+
+### Second expert (noise model)
+
+`src/expert.py` trains a second, different kind of model: fixed high-pass (SRM-style) filters plus a ResNet-18 that reads 256 × 256 crops at the image's **native resolution**. The main model sees a 224 px resized view, where the finest generator traces are lost. The two are combined by a logistic regression fitted on val; it is switched on only if it beats the main model alone there.
+
+```bash
+python -m src.expert train configs/config.yaml                     # -> checkpoints/expert/best.pt
+python -m src.expert fuse configs/config.yaml checkpoints/v2/best.pt  # needs the --scan calibration; writes "expert" into the calib JSON
+python -m src.expert fuse configs/config.yaml checkpoints/v2/best.pt --split test --sources openfake_test,openfake_reddit
+```
 
 ## 5. Run the app
 
@@ -164,15 +200,16 @@ streamlit run app/streamlit_app.py    # UI:  http://localhost:8501
 - **Which model:** the `CHECKPOINT` environment variable if it is set. Otherwise `train.checkpoint` from `configs/config.yaml` (`checkpoints/v2/best.pt`) if that file exists, otherwise `checkpoints/best.pt`. Class names come from the checkpoint.
 - **UI → API:** the UI sends images to `API_URL` (default `http://127.0.0.1:8000`) and accepts JPG, PNG and WebP. Streamlit listens on all network interfaces by default; add `--server.address 127.0.0.1` to keep it on your machine.
 - **API:**
-  - `GET /health` returns `{"ok": true, "device": ..., "model": {"checkpoint", "epoch", "calibrated"}}`.
-  - `POST /analyze` takes the image in the multipart field `file` (max 25 MB). It returns `verdict` (`AI-generated`, `Real` or `Uncertain`), `prob_ai` (calibrated), `prob_ai_raw`, `prob_ai_final` (after metadata), `pixel_verdict`, `likely_generator` (null for real images, `unknown` when no known family fits), `generator_probs`, `basis` (`pixels` or `metadata+pixels`), `reasons` (plain-English lines), `metadata`, `image` (format, size, JPEG quality), `model`, `timings_ms` and `cached`.
-  - Options: `explain=true` (default) adds `gradcam_<fmt>` and `spectrum_<fmt>` (base64) and `stability` (P(AI) after each corruption, the survival test); `explain=false` is the fast path. `image_format=png` (default) or `jpeg` (much faster and smaller).
-  - `POST /analyze/batch` takes up to 16 files in the field `files` and scores them in one model pass (no explanation images).
+  - `GET /health` returns `{"ok": true, "device": ..., "model": {"checkpoint", "epoch", "calibrated", "scan_available"}}`.
+  - `POST /analyze` takes the image in the multipart field `file` (max 25 MB). It returns `verdict` (`AI-generated`, `Real` or `Uncertain`), `prob_ai` (calibrated), `prob_ai_raw`, `prob_ai_final` (after metadata), `pixel_verdict`, `likely_generator` (null for real images, `unknown` when no known family fits), `generator_probs`, `basis` (`pixels` or `metadata+pixels`), `reasons` (plain-English lines), `metadata`, `image` (format, size, JPEG quality), `model`, `timings_ms` and `cached`; `scan` (`tiles`: P(AI) of the 9 tiles, row by row) when the whole-image scan ran; `custom_generator` when you taught it generators.
+  - Options: `explain=true` (default) adds `gradcam_<fmt>` and `spectrum_<fmt>` (base64) and `stability` (P(AI) after each corruption, the survival test); `explain=false` is the fast path. `image_format=png` (default) or `jpeg` (much faster and smaller). With the scan, `explain=true` also adds the AI map `ai_map_<fmt>`. `scan=true` (default) or `false`.
+  - `POST /analyze/batch` takes up to 16 files in the field `files` and scores them in one model pass (no explanation images); `scan` as above.
+  - `GET /generators` lists the generators taught by example, `POST /generators/reload` re-reads `data/custom_generators/`, `POST /feedback` saves a correction (sections above).
   - Repeated uploads are answered from a small cache (SHA-256 of the bytes). Errors: 413 for files over 25 MB, 400 if the file is not a readable image.
   ```bash
   curl -F "file=@photo.jpg" http://127.0.0.1:8000/analyze     # Windows PowerShell: curl.exe
   ```
-- The model judges the central square of the image: the short side is resized to 224 px, then the center is cropped. The Grad-CAM heatmap is drawn over that same square. The spectrum is computed on a 512 × 512 crop from the center of the image at its own resolution, because resizing would hide the fine periodic traces generators leave. Metadata is only a hint, because it is easy to strip or fake.
+- Without the scan, the model judges the central square of the image: the short side is resized to 224 px, then the center is cropped. The Grad-CAM heatmap is always drawn over that central square. The spectrum is computed on a 512 × 512 crop from the center of the image at its own resolution, because resizing would hide the fine periodic traces generators leave. Metadata is only a hint, because it is easy to strip or fake.
 - **Speed** (RTX 5060 Laptop GPU, fp16, measured with the final model): a verdict (`explain=false`) takes 40–120 ms. With explanations and the survival test (`image_format=jpeg`), it takes 70–470 ms. Verdict and Grad-CAM come from one model pass. The UI shows the verdict first and the explanations after. `python -m src.benchmark` measures each step. The API runs one warm-up pass when it starts, so the first request is as fast as the rest. It uses under 2 GB of GPU memory.
 
 **Docker / Hugging Face Space:** see [deploy/README_DEPLOY.md](deploy/README_DEPLOY.md) (CPU and GPU images, `docker compose up --build`, one-port Space). Weights are never inside the image.
@@ -230,15 +267,12 @@ streamlit run app/streamlit_app.py    # UI:  http://localhost:8501
 - Antivirus can lock a freshly written checkpoint for a moment. Saving retries for up to a minute. If the file stays locked, the new checkpoint is kept as `<name>.pt.tmp` and training continues.
 - `src/pipeline.py` and the check in `src/download_data.py` for shards claimed by a stopped process use PowerShell and `tasklist` on Windows, and `ps` and `os.kill(pid, 0)` elsewhere.
 
-## Results
-
-Results will be added after the stage-2 evaluation.
-
 ## Project layout
 
 ```
 configs/config.yaml     stage 2: all datasets, 8 classes -> checkpoints/v2/
 configs/stage1.yaml     stage 1: CIFAKE, GenImage, ArtiFact, Kaggle -> checkpoints/best.pt
+configs/stage3.yaml     stage 3: more data for the weakest generators, fine-tuned from stage 2 -> checkpoints/v3/
 configs/smoke.yaml      one short epoch to check the pipeline
 src/download_data.py    download the datasets from Hugging Face and extract the images (resumable)
 src/labels.py           generator classes and folder-name -> class rules
@@ -248,11 +282,13 @@ src/augment.py          robustness corruptions, MatchJpeg, test conditions
 src/model.py            CLIP ViT backbone + two heads, checkpoint loading
 src/train.py            training (--init-from, --resume)
 src/evaluate.py         robustness, per-generator and confusion reports
-src/pipeline.py         unattended stage 2: downloads -> manifest -> training -> evaluation -> calibration
+src/pipeline.py         unattended stages (python -m src.pipeline stage2|stage3): downloads -> manifest -> training -> evaluation -> calibration -> benchmark card
 src/calibrate.py        confidence calibration: temperatures, "Uncertain" band, "unknown generator" cutoff
 src/predictor.py        inference, Grad-CAM, FFT spectrum, survival test, calibrated verdict + provenance
 src/benchmark.py        latency of each step
 src/provenance.py       file metadata: EXIF, XMP / IPTC source type, PNG generation parameters, C2PA claims
+src/fingerprints.py     teach a new generator from example images (fingerprint bank)
+src/expert.py           second expert: native-resolution noise model and its combination with the main model
 api/main.py             FastAPI backend
 app/streamlit_app.py    Streamlit UI
 ```

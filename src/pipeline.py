@@ -35,7 +35,8 @@ STAGES = {
                "expected": {"openfake": 109, "openfake_test": 2, "openfake_reddit": 1},
                "init_from": "checkpoints/v2/best.pt", "eval_dir": "reports/v3", "baseline": "reports"},
 }
-WAIT_FOR = ("src.train", "src.download_data", "src.evaluate", "src.build_manifest", "src.calibrate")  # never overlap these
+WAIT_FOR = ("src.train", "src.download_data", "src.evaluate", "src.build_manifest", "src.calibrate",
+            "src.expert")  # never overlap these
 TRAIN_TRIES = 3
 LOG = Path("reports/pipeline.log")
 
@@ -186,6 +187,10 @@ def main(stage="stage3"):
     if run(["-m", "src.calibrate", CONFIG, ckpt], f"calibrate_{tag}.log") == 0:
         run(["-m", "src.calibrate", CONFIG, ckpt, "--split", "test",
              "--sources", "openfake_test,openfake_reddit"], f"calibrate_{tag}.log")
+        # the whole-image scan's own calibration (added to the same JSON), then its test report
+        if run(["-m", "src.calibrate", CONFIG, ckpt, "--scan"], f"calibrate_{tag}.log") == 0:
+            run(["-m", "src.calibrate", CONFIG, ckpt, "--scan", "--split", "test",
+                 "--sources", "openfake_test,openfake_reddit"], f"calibrate_{tag}.log")
     else:
         log(f"WARNING: calibration failed (see reports/calibrate_{tag}.err.log); the app works without it")
 

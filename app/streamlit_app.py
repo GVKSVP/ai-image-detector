@@ -78,7 +78,10 @@ def show_verdict(res: dict):
         st.info(f"This verdict comes from the file's own declaration in its metadata. "
                 f"The pixels alone say {res.get('pixel_verdict')} ({res['prob_ai']:.0%} AI).")
     gen = res.get("likely_generator")
-    if gen == "unknown":
+    cg = res.get("custom_generator") or {}
+    if cg.get("match") and gen == cg.get("name"):
+        st.markdown(f"**Most likely generator:** {plain(gen)} (learned from your examples)")
+    elif gen == "unknown":
         st.markdown("**Most likely generator:** unknown")
         st.caption("No generator family the model knows fits well: it may be a newer or unseen generator.")
     elif gen:
@@ -92,15 +95,38 @@ def show_verdict(res: dict):
 
 def show_explanations(ex: dict):
     fmt_ = "jpeg" if "gradcam_jpeg" in ex else "png"
-    e1, e2 = st.columns(2)
-    e1.image(base64.b64decode(ex[f"gradcam_{fmt_}"]), width="stretch",
-             caption="Grad-CAM: regions that drove the AI score (the center crop the model sees)")
-    e2.image(base64.b64decode(ex[f"spectrum_{fmt_}"]), width="stretch",
-             caption="Frequency spectrum: AI images often show grid/star patterns")
+    has_map = f"ai_map_{fmt_}" in ex
+    cols = st.columns(3 if has_map else 2)
+    if has_map:
+        cols[0].image(base64.b64decode(ex[f"ai_map_{fmt_}"]), width="stretch",
+                      caption="AI map: each part of the whole image scored on its own (green real, red AI)")
+    cols[-2].image(base64.b64decode(ex[f"gradcam_{fmt_}"]), width="stretch",
+                   caption="Grad-CAM: regions that drove the AI score (the center crop the model sees)")
+    cols[-1].image(base64.b64decode(ex[f"spectrum_{fmt_}"]), width="stretch",
+                   caption="Frequency spectrum: AI images often show grid/star patterns")
     if ex.get("stability"):
         line = next((r for r in ex.get("reasons", []) if r.startswith("Survival test")), "Survival test")
         scores = " · ".join(f"{CONDITION_NAMES.get(c, c)} {p:.0%}" for c, p in ex["stability"].items())
         st.caption(f"{plain(line)}  \nP(AI) after re-encoding: {plain(scores)}")
+
+
+def feedback_box(raw: bytes, name: str, res: dict):
+    """Corrections go to the API's /feedback: saved for the next training run."""
+    with st.expander("Is this verdict wrong? Tell the model"):
+        with st.form("feedback"):
+            truth = st.radio("What is this image really?", ["AI-generated", "Real photo"], horizontal=True,
+                             index=1 if res.get("verdict") == "AI-generated" else 0)
+            gen = st.selectbox("Which generator, if you know it (AI images only)",
+                               ["don't know"] + [g for g in GENERATOR_NAMES if g not in ("real", "dalle")],
+                               format_func=lambda g: GENERATOR_NAMES.get(g, g))
+            if st.form_submit_button("Save for the next training run"):
+                data = {"label": "real" if truth == "Real photo" else "ai", "generator": "" if gen == "don't know" else gen}
+                try:
+                    r = requests.post(f"{API}/feedback", files={"file": (name, raw)}, data=data, timeout=60)
+                    r.raise_for_status()
+                    st.success(f"Saved ({r.json()['total']} corrected images so far). The next training run learns from it.")
+                except (requests.RequestException, ValueError, KeyError) as e:
+                    st.error(f"Could not save the correction ({type(e).__name__}).")
 
 
 def show_metadata(md: dict):
@@ -137,10 +163,11 @@ if up:
         st.image(preview, caption="Uploaded image", width="stretch")
 
     st.subheader("Why? Explainability")
-    with st.spinner("Computing Grad-CAM, spectrum and survival test..."):
+    with st.spinner("Computing the AI map, Grad-CAM, spectrum and survival test..."):
         ex = ask(raw, up.name, explain="true", image_format="jpeg")
     show_explanations(ex)
     show_metadata(res.get("metadata") or {})
+    feedback_box(raw, up.name, res)
 
     times = [f"{label} {r['timings_ms']['total']:.0f} ms" + (" (cached)" if r.get("cached") else "")
              for label, r in (("verdict", res), ("explanations", ex)) if "total" in r.get("timings_ms", {})]

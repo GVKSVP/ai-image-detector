@@ -1,7 +1,7 @@
 """Confidence calibration: make "93% AI" mean 93%, and learn when to say "Uncertain" / "unknown generator".
 
 python -m src.calibrate [cfg] [ckpt] [--per-source 2000] [--device cuda|cpu] [--workers 4]
-                        [--out PATH] [--cache PATH] [--refit] [--split val|test] [--sources a,b]
+                        [--out PATH] [--cache PATH] [--refit] [--split val|test] [--sources a,b] [--scan]
 
 Fit mode (--split val, default): runs the model on up to N val images per source, fits
   * Tb  binary temperature   p_ai = sigmoid(logit / Tb)
@@ -12,6 +12,11 @@ Fit mode (--split val, default): runs the model on up to N val images per source
 and writes <ckpt>.calib.json (or --out).
 Eval mode (--split test --sources openfake_test,openfake_reddit): reads that JSON, never changes it, and
 reports calibrated metrics + how often attributions of unseen generators fall below u.
+
+--scan: the same for the whole-image scan (src.data.scan_views: center crop, mirror, 3x3 grid of tiles;
+  the logits are averaged over the 11 views). Averaging makes logits less extreme, so the scan needs its
+  own temperatures and band: fit mode adds them to the JSON under "scan" (the rest stays as it was);
+  eval mode reports with them.
 
 Logits are cached in an .npz, so --refit (no model, no images) re-fits instantly.
 
@@ -34,7 +39,7 @@ from sklearn.metrics import roc_auc_score
 from torch.utils.data import DataLoader, Dataset
 
 from src.augment import TEST_CONDITIONS
-from src.data import build_transforms, open_rgb
+from src.data import build_transforms, open_rgb, scan_views
 from src.labels import IGNORE
 from src.model import load_detector
 
@@ -58,8 +63,8 @@ def condition_for(path: str) -> str:
 
 
 class CondDataset(Dataset):
-    def __init__(self, df, tf):
-        self.paths, self.conds, self.tf = list(df.path), list(df.condition), tf
+    def __init__(self, df, tf, scan_size=None):
+        self.paths, self.conds, self.tf, self.scan = list(df.path), list(df.condition), tf, scan_size
 
     def __len__(self):
         return len(self.paths)
@@ -67,22 +72,27 @@ class CondDataset(Dataset):
     def __getitem__(self, i):
         try:
             img = TEST_CONDITIONS[self.conds[i]](open_rgb(self.paths[i]))
+            if self.scan:
+                return torch.stack([self.tf(v) for v in scan_views(img, self.scan)]), True
             return self.tf(img), True
         except Exception as e:  # unreadable file: flagged and dropped later
             print(f"WARNING: unreadable image skipped: {self.paths[i]} ({type(e).__name__})", flush=True)
-            return torch.zeros(3, 224, 224), False
+            return torch.zeros(*((11,) if self.scan else ()), 3, 224, 224), False
 
 
 @torch.no_grad()
-def collect(model, df, tf, device, workers):
-    dl = DataLoader(CondDataset(df, tf), batch_size=32, num_workers=workers)
+def collect(model, df, tf, device, workers, scan_size=None):
+    bs = 8 if scan_size else 32  # a scan batch holds 11 views per image
+    dl = DataLoader(CondDataset(df, tf, scan_size), batch_size=bs, num_workers=workers)
     lb, lg, ok = [], [], []
     for n, (x, good) in enumerate(dl):
+        views = x.shape[1] if x.dim() == 5 else 1
         with torch.autocast("cuda", dtype=torch.float16, enabled=device == "cuda"):
-            b, g = model(x.to(device))
-        lb.append(b.float().cpu()); lg.append(g.float().cpu()); ok.append(good)
-        if n % 20 == 0:
-            print(f"  {min((n + 1) * 32, len(df))}/{len(df)}", flush=True)
+            b, g = model(x.view(-1, *x.shape[-3:]).to(device))
+        b, g = b.float().view(len(good), views).mean(1), g.float().view(len(good), views, -1).mean(1)
+        lb.append(b.cpu()); lg.append(g.cpu()); ok.append(good)
+        if n % (80 if scan_size else 20) == 0:
+            print(f"  {min((n + 1) * bs, len(df))}/{len(df)}", flush=True)
     return torch.cat(lb).numpy(), torch.cat(lg).numpy(), torch.cat(ok).numpy()
 
 
@@ -196,7 +206,7 @@ def load_or_collect(args, cfg, ckpt, split, sources, cache):
     model, ck = load_detector(ckpt, args.device)
     tf = build_transforms(ck["image_size"], ck["mean"], ck["std"], train=False)
     torch.set_num_threads(4 if args.device == "cpu" else 1)
-    lb, lg, ok = collect(model.eval(), df, tf, args.device, args.workers)
+    lb, lg, ok = collect(model.eval(), df, tf, args.device, args.workers, ck["image_size"] if args.scan else None)
     df, lb, lg = df[ok].reset_index(drop=True), lb[ok], lg[ok]
     data = {"logit": lb, "gen_logits": lg, "binary": df.binary.values, "generator": df.generator.values,
             "source": df.source.values.astype(str), "condition": df.condition.values.astype(str),
@@ -231,18 +241,19 @@ def main():
     ap.add_argument("--refit", action="store_true", help="use cached logits, skip the model")
     ap.add_argument("--split", default="val", choices=["val", "test"])
     ap.add_argument("--sources")
+    ap.add_argument("--scan", action="store_true", help="whole-image scan (11 views, mean logit)")
     args = ap.parse_args()
 
     cfg = yaml.safe_load(open(args.cfg))
     ckpt = args.ckpt or cfg["train"]["checkpoint"]
     out_path = Path(args.out) if args.out else Path(ckpt).with_suffix(".calib.json")
-    cache = Path(args.cache) if args.cache else Path(ckpt).with_suffix(f".{args.split}_logits.npz")
+    cache = Path(args.cache) if args.cache else         Path(ckpt).with_suffix(f".{args.split}{'_scan' if args.scan else ''}_logits.npz")
     sources = args.sources.split(",") if args.sources else None
     d = load_or_collect(args, cfg, ckpt, args.split, sources, cache)
     y, z, gl, gen = d["binary"].astype(float), d["logit"], d["gen_logits"], d["generator"]
 
     if args.split == "test":
-        evaluate_only(d, out_path)
+        evaluate_only(d, out_path, args.scan)
         return
 
     # ----- fit -----
@@ -284,18 +295,30 @@ def main():
                           "generator_nll_before_after": list(gen_before), "reliability": rel,
                           "youden_threshold_per_source": thr, "per_condition_after": cond_auc},
               "created": datetime.now().isoformat(timespec="seconds")}
+    if args.scan:  # stored beside the center-crop calibration, which stays as it was
+        base = json.loads(out_path.read_text())
+        if base["checkpoint_epoch"] != result["checkpoint_epoch"]:
+            raise SystemExit(f"{out_path} is for another checkpoint: run the calibration without --scan first")
+        keep = ("binary_temperature", "generator_temperature", "threshold", "uncertain_band",
+                "unknown_generator_below", "fitted_on", "metrics", "created")
+        base["scan"] = {"views": 11, **{k: result[k] for k in keep}}
+        result = base
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(result, indent=2))
-    print("wrote", out_path)
+    print("wrote", out_path, "(scan section)" if args.scan else "")
 
 
 def _gen_nll(gl, gt, gm, t):
     return float(-np.log(np.clip(softmax(gl[gm] / t)[np.arange(gm.sum()), gt], 1e-7, 1)).mean())
 
 
-def evaluate_only(d, json_path):
+def evaluate_only(d, json_path, scan=False):
     """Test sources: apply the saved calibration without changing it."""
     c = json.loads(Path(json_path).read_text())
+    if scan:
+        if "scan" not in c:
+            raise SystemExit(f"{json_path} has no scan calibration: run the fit with --scan first")
+        c = c["scan"]
     tb, tg, (lo, hi), u = c["binary_temperature"], c["generator_temperature"], c["uncertain_band"], c["unknown_generator_below"]
     print(f"using {json_path}: Tb={tb:.3f} Tg={tg:.3f} band=[{lo},{hi}] u={u:.3f} (file not modified)\n")
     summarize(d, tb, tg)

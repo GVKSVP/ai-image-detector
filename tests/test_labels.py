@@ -16,7 +16,7 @@ CASES = {
     "midjourney-7": "midjourney", "Midjourney": "midjourney", "mj": "midjourney",
     "chroma": "flux", "mystic": "flux", "amateur-photography": "flux", "flux.2-klein-9b": "flux",
     "flux-1.1-pro": "flux", "flux-2-pro-25-11-25": "flux",
-    "4o-26-3-25": "openai", "recraft-v3-24-7-25": "other_diffusion", "halfmoon-4-4-25": "other_diffusion",
+    "4o-26-3-25": "openai", "google": "google", "other_diffusion": "other_diffusion", "gan": "gan", "recraft-v3-24-7-25": "other_diffusion", "halfmoon-4-4-25": "other_diffusion",
     "imagen-4-ultra-24-7-25": "google", "midjourney-5.2": "midjourney", "janus-7b": "other_diffusion",
     "BigGAN": "gan", "stylegan": "gan", "ProGAN": "gan",
     "fake": None, "ai": None, "unknown": None,

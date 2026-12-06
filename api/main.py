@@ -10,6 +10,7 @@ import os
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
 
 import hashlib
+import io
 import threading
 import time
 from collections import OrderedDict
@@ -17,12 +18,15 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from PIL import Image
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 
+from src.labels import GENERATORS
 from src.predictor import Predictor, describe_error
 
 MAX_BYTES = 25 * 1024 * 1024
 MAX_BATCH = 16
+FEEDBACK_DIR = Path(os.getenv("FEEDBACK_DIR", "data/raw/feedback/train"))  # a training source (configs/stage3.yaml)
 
 
 def default_checkpoint() -> str:
@@ -72,8 +76,8 @@ def _read(file: UploadFile) -> bytes:
     return raw
 
 
-def _key(raw: bytes, explain: bool, image_format: str):
-    return hashlib.sha256(raw).hexdigest(), explain, image_format if explain else None
+def _key(raw: bytes, explain: bool, image_format: str, scan: bool):
+    return hashlib.sha256(raw).hexdigest(), explain, image_format if explain else None, scan
 
 
 @app.get("/health")
@@ -84,19 +88,23 @@ def health():
 # Plain `def` endpoints run in FastAPI's thread pool, so a long request doesn't block the server.
 # The predictor runs the work on its own long-lived inference thread, one request at a time.
 @app.post("/analyze")
-def analyze(file: UploadFile = File(...), explain: bool = True, image_format: Literal["png", "jpeg"] = "png"):
+def analyze(file: UploadFile = File(...), explain: bool = True, image_format: Literal["png", "jpeg"] = "png",
+            scan: bool = True):
     """explain=false: verdict, probabilities, generator, reasons and metadata only (the fast path).
     explain=true adds the Grad-CAM and spectrum images (base64, keys gradcam_<image_format> and
     spectrum_<image_format>) and the survival test. png is the default so existing clients keep working;
-    jpeg is much faster to encode and 4-5x smaller."""
+    jpeg is much faster to encode and 4-5x smaller.
+    scan=true (default, when the model has a scan calibration): whole-image scan, 11 views, more accurate;
+    adds "scan" (3x3 tile scores) and, with explain, the AI map (ai_map_<image_format>). scan=false: the
+    center crop only (faster on a CPU)."""
     t0 = time.perf_counter()
     raw = _read(file)
-    key = _key(raw, explain, image_format)
+    key = _key(raw, explain, image_format, scan)
     hit = cache.get(key)
     if hit is not None:
         return {**hit, "cached": True, "timings_ms": {"total": round((time.perf_counter() - t0) * 1000, 1)}}
     try:
-        result = predictor.predict(raw, explain=explain, image_format=image_format)
+        result = predictor.predict(raw, explain=explain, image_format=image_format, scan=scan)
     except Exception as e:
         raise HTTPException(400, describe_error(e))
     result["cached"] = False
@@ -104,8 +112,46 @@ def analyze(file: UploadFile = File(...), explain: bool = True, image_format: Li
     return result
 
 
+@app.get("/generators")
+def generators():
+    """Custom generators learned from examples in data/custom_generators/<name>/ (see src/fingerprints.py)."""
+    return predictor.bank.summary()
+
+
+@app.post("/generators/reload")
+def reload_generators():
+    """Re-read data/custom_generators/ after adding or removing example images."""
+    summary = predictor.bank.reload()
+    cache.clear()  # cached results were made with the old set
+    return summary
+
+
+@app.post("/feedback")
+def feedback(file: UploadFile = File(...), label: Literal["real", "ai"] = Form(...), generator: str = Form("")):
+    """Save a corrected image for the next training run: data/raw/feedback/train/<real | generator | fake>/.
+    generator: one of the model's classes (e.g. midjourney, openai, flux) if known, else left empty."""
+    raw = _read(file)
+    try:
+        ext = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}[Image.open(io.BytesIO(raw)).format]
+    except Exception:
+        raise HTTPException(400, "Not an image file this tool can read (use JPEG, PNG or WebP)")
+    if label == "real":
+        folder = "real"
+    elif generator in GENERATORS and generator != "real":
+        folder = generator
+    else:
+        folder = "fake"  # AI, generator unknown: only the real/AI head learns from it
+    d = FEEDBACK_DIR / folder
+    d.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    for old in FEEDBACK_DIR.glob(f"*/{digest}.*"):  # the same image corrected again: keep only the newest label
+        old.unlink()
+    (d / f"{digest}{ext}").write_bytes(raw)
+    return {"saved": f"{folder}/{digest}{ext}", "total": sum(1 for _ in FEEDBACK_DIR.glob("*/*.*"))}
+
+
 @app.post("/analyze/batch")
-def analyze_batch(files: list[UploadFile] = File(...)):
+def analyze_batch(files: list[UploadFile] = File(...), scan: bool = True):
     """Verdicts for up to 16 images with one batched model pass (no explanation images). Each result
     has the keys of /analyze?explain=false plus "filename"; an unreadable file gets {"filename", "error"}."""
     t0 = time.perf_counter()
@@ -117,14 +163,14 @@ def analyze_batch(files: list[UploadFile] = File(...)):
         if len(raw) > MAX_BYTES:
             results[i] = {"error": "Image larger than 25 MB"}
             continue
-        key = _key(raw, False, None)
+        key = _key(raw, False, None, scan)
         hit = cache.get(key)
         if hit is not None:
             results[i] = {**hit, "cached": True}
         else:
             todo.append((i, raw, key))
     if todo:
-        for (i, _, key), res in zip(todo, predictor.predict_batch([raw for _, raw, _ in todo])):
+        for (i, _, key), res in zip(todo, predictor.predict_batch([raw for _, raw, _ in todo], scan=scan)):
             if "error" not in res:
                 res["cached"] = False
                 cache.put(key, res)
