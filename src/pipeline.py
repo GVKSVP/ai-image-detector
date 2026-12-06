@@ -1,12 +1,12 @@
-"""Unattended stage-2 pipeline: wait -> finish downloads -> manifest -> train on everything -> evaluate -> calibrate.
+"""Unattended training pipeline: wait -> finish downloads -> manifest -> train -> evaluate -> calibrate -> report.
 
-python -m src.pipeline
+python -m src.pipeline [stage2|stage3]      (default stage3)
 
 Runs as its own process so it survives the Claude Code chat closing. Every step is resumable: if the
 PC restarts, start it again; finished downloads, the manifest and trained epochs are kept.
 Only one pipeline may run at a time (two would both train): a second one exits at once.
-Logs: reports/pipeline.log (this script), reports/download_pipeline.log, reports/build_manifest_v2.log,
-reports/train_v2.log (+ .err.log), reports/eval_v2.log.
+Logs: reports/pipeline.log (this script), reports/download_pipeline.log, and per stage <tag> (v2, v3):
+reports/build_manifest_<tag>.log, train_<tag>.log (+ .err.log), eval_<tag>.log, calibrate_<tag>.log.
 """
 import os
 import re
@@ -21,12 +21,21 @@ import pandas as pd
 import yaml
 
 PY = sys.executable
-DOWNLOADS = ["openfake", "openfake_more", "openfake_test", "openfake_reddit"]  # src.download_data names
-# finished shards expected per data/raw/<folder>/.done (openfake_more writes into openfake: 20 + 8)
-EXPECTED = {"openfake": 28, "openfake_test": 2, "openfake_reddit": 1}
+STAGE2_DOWNLOADS = ["openfake", "openfake_more", "openfake_test", "openfake_reddit"]  # src.download_data names
+STAGES = {
+    # downloads, finished shards expected per data/raw/<folder>/.done, the model training starts from,
+    # and where the evaluation goes (reports/ for stage 2, as before)
+    "stage2": {"config": "configs/config.yaml", "tag": "v2", "downloads": STAGE2_DOWNLOADS,
+               "expected": {"openfake": 28, "openfake_test": 2, "openfake_reddit": 1},
+               "init_from": "checkpoints/best.pt", "eval_dir": "reports", "baseline": "reports/stage1"},
+    # stage 3 writes its new sets into data/raw/openfake: 28 + 6 OpenFake, 20 + 30 + 15 + 8 Rapidata, 2 CF
+    "stage3": {"config": "configs/stage3.yaml", "tag": "v3",
+               "downloads": STAGE2_DOWNLOADS + ["openfake_more2", "rapidata_mj", "rapidata_ideogram",
+                                                "rapidata_recraft", "rapidata_flux2", "cf_commercial"],
+               "expected": {"openfake": 109, "openfake_test": 2, "openfake_reddit": 1},
+               "init_from": "checkpoints/v2/best.pt", "eval_dir": "reports/v3", "baseline": "reports"},
+}
 WAIT_FOR = ("src.train", "src.download_data", "src.evaluate", "src.build_manifest", "src.calibrate")  # never overlap these
-STAGE1_BEST = "checkpoints/best.pt"
-CONFIG = "configs/config.yaml"
 TRAIN_TRIES = 3
 LOG = Path("reports/pipeline.log")
 
@@ -93,14 +102,16 @@ def shards_done(folder):
     return sum(1 for m in d.iterdir() if not m.read_text(errors="ignore").startswith("claimed"))
 
 
-def main():
+def main(stage="stage3"):
+    st = STAGES[stage]
+    CONFIG, tag, EXPECTED = st["config"], st["tag"], st["expected"]
     LOG.parent.mkdir(exist_ok=True)
     other = busy(["src.pipeline"])
     if other is None or other:
         log(f"another src.pipeline is running ({other}) or processes can't be listed: exiting "
             "(two pipelines would both train)")
         return 1
-    log("pipeline started")
+    log(f"pipeline started: {stage}")
     cfg = yaml.safe_load(open(CONFIG))
 
     # 1) wait until no training, download, manifest build or evaluation is running
@@ -120,7 +131,7 @@ def main():
         if all(shards_done(f) >= n for f, n in EXPECTED.items()):
             break
         log(f"downloads incomplete {({f: shards_done(f) for f in EXPECTED})}, downloading (try {attempt + 1}/3)")
-        run(["-m", "src.download_data", *DOWNLOADS], "download_pipeline.log")
+        run(["-m", "src.download_data", *st["downloads"]], "download_pipeline.log")
     for f, n in EXPECTED.items():
         log(f"{f}: {shards_done(f)}/{n} shards done")
     if any(shards_done(f) < n for f, n in EXPECTED.items()):
@@ -129,8 +140,8 @@ def main():
     log(f"disk free: {shutil.disk_usage('.').free / 1e9:.1f} GB")
 
     # 3) manifest + label sanity check (folders real_* / real hold real photos, every other folder fakes)
-    if run(["-m", "src.build_manifest"], "build_manifest_v2.log") != 0:
-        log("STOP: build_manifest failed (see reports/build_manifest_v2.err.log)")
+    if run(["-m", "src.build_manifest", CONFIG], f"build_manifest_{tag}.log") != 0:
+        log(f"STOP: build_manifest failed (see reports/build_manifest_{tag}.err.log)")
         return 1
     df = pd.read_csv(cfg["data"]["manifest"])
     of = df[df.source.str.startswith("openfake")]
@@ -144,41 +155,48 @@ def main():
     log(f"manifest: {len(df):,} images; OpenFake {len(of):,} (label check OK); "
         f"per source/split: {df.groupby(['source', 'split']).size().to_dict()}")
 
-    # 4) stage-2 training: resume if a run was interrupted, retry after a crash
-    last = cfg["train"].get("last_checkpoint", "checkpoints/v2/last.pt")
+    # 4) training: resume if a run was interrupted, retry after a crash
+    last = cfg["train"]["last_checkpoint"]
     for attempt in range(TRAIN_TRIES):
         if Path(last).exists():
             args = ["-m", "src.train", CONFIG, "--resume"]
         else:
-            args = ["-m", "src.train", CONFIG, "--init-from", STAGE1_BEST]
-        rc = run(args, "train_v2.log", {"TQDM_MININTERVAL": "30"})
+            args = ["-m", "src.train", CONFIG, "--init-from", st["init_from"]]
+        rc = run(args, f"train_{tag}.log", {"TQDM_MININTERVAL": "30"})
         if rc == 0:
             break
-        log(f"training exited with code {rc} (try {attempt + 1}/{TRAIN_TRIES}); see reports/train_v2.err.log")
+        log(f"training exited with code {rc} (try {attempt + 1}/{TRAIN_TRIES}); see reports/train_{tag}.err.log")
         time.sleep(120)
     else:
-        log("STOP: training failed 3 times; fix the error, then rerun `python -m src.pipeline` to resume")
+        log(f"STOP: training failed 3 times; fix the error, then rerun `python -m src.pipeline {stage}` to resume")
         return 1
 
-    # 5) evaluation of the stage-2 model (one retry)
+    # 5) evaluation (one retry)
+    ckpt = cfg["train"]["checkpoint"]
     for attempt in range(2):
-        rc = run(["-m", "src.evaluate", CONFIG], "eval_v2.log")
+        rc = run(["-m", "src.evaluate", CONFIG, ckpt, st["eval_dir"]], f"eval_{tag}.log")
         if rc == 0:
             break
     if rc != 0:
-        log("WARNING: evaluation failed (see reports/eval_v2.err.log); calibrating anyway")
+        log(f"WARNING: evaluation failed (see reports/eval_{tag}.err.log); calibrating anyway")
 
     # 6) confidence calibration for the app (fit on val -> <checkpoint>.calib.json, then a read-only report
     #    on the test sets). Not fatal: without the file the app uses the raw scores and threshold 0.5.
-    ckpt = cfg["train"]["checkpoint"]
-    if run(["-m", "src.calibrate", CONFIG, ckpt], "calibrate_v2.log") == 0:
+    calib = str(Path(ckpt).with_suffix(".calib.json"))
+    if run(["-m", "src.calibrate", CONFIG, ckpt], f"calibrate_{tag}.log") == 0:
         run(["-m", "src.calibrate", CONFIG, ckpt, "--split", "test",
-             "--sources", "openfake_test,openfake_reddit"], "calibrate_v2.log")
+             "--sources", "openfake_test,openfake_reddit"], f"calibrate_{tag}.log")
     else:
-        log("WARNING: calibration failed (see reports/calibrate_v2.err.log); the app works without it")
+        log(f"WARNING: calibration failed (see reports/calibrate_{tag}.err.log); the app works without it")
+
+    # 7) benchmark card, compared with the previous stage (pandas only, seconds)
+    if rc == 0:
+        run(["-m", "src.report", st["eval_dir"], "--calib", calib, "--baseline", st["baseline"],
+             "--manifest", cfg["data"]["manifest"], "--title", f"Benchmark card ({stage})", "--readme-snippet"],
+            f"report_{tag}.log")
     log("pipeline finished" if rc == 0 else "pipeline finished, but evaluation failed")
     return rc
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(*sys.argv[1:2]))

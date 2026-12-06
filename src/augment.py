@@ -60,23 +60,12 @@ class MatchJpeg:
     def __init__(self, qualities_by_source: dict, deterministic=False):
         self.q = {s: list(v) for s, v in qualities_by_source.items() if v}
         self.deterministic = deterministic
-        self.legacy = False
-
-    def __setstate__(self, state):
-        # A training process started with the older version (one quality list for all sources) pickles
-        # {"qualities", "deterministic"}; its DataLoader workers re-import this file, so accept that too.
-        if "qualities" in state:
-            state = {"q": {None: list(state["qualities"])}, "deterministic": state["deterministic"], "legacy": True}
-        self.__dict__.update(state)
 
     def applies_to(self, path: str, source: str) -> bool:
-        ext = path[path.rfind("."):].lower()
-        if self.legacy:
-            return bool(self.q[None]) and ext in {".png", ".bmp"}  # old behaviour, unchanged
-        return source in self.q and ext in self.NON_JPEG
+        return source in self.q and path[path.rfind("."):].lower() in self.NON_JPEG
 
     def __call__(self, img: Image.Image, path: str, source: str) -> Image.Image:
-        qs = self.q[None if self.legacy else source]
+        qs = self.q[source]
         if self.deterministic:
             q = qs[int(hashlib.md5(path.encode()).hexdigest(), 16) % len(qs)]
         else:

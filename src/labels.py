@@ -35,7 +35,7 @@ def generator_from_name(name: str):
         return "real"
     if "midjourney" in n or n == "mj":
         return "midjourney"
-    if "dall" in n or "gpt_image" in n or "gpt_4o" in n or n.startswith("openai"):
+    if "dall" in n or "gpt_image" in n or "gpt_4o" in n or n.startswith(("openai", "4o_")):  # 4o_*: GPT-4o image
         return "openai"
     if re.search(r"imagen(?!et)", n) or "nano_banana" in n or "gemini" in n:  # not "...imagenet..."
         return "google"

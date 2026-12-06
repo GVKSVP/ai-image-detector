@@ -46,8 +46,6 @@ def drop_duplicates(df: pd.DataFrame) -> pd.DataFrame:
     if not size.duplicated().any():
         return df
     cand = df[size.duplicated(keep=False)].assign(size=size)
-    if cand.empty:
-        return df
     cand["head"] = cand.path.map(lambda p: _hash(p, head_only=True))
     cand = cand[cand.duplicated(["size", "head"], keep=False)]
     big = cand["size"] > (1 << 16)  # files up to 64 KB are fully covered by the head hash

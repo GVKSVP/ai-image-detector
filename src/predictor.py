@@ -308,19 +308,6 @@ class Predictor:
         g = torch.softmax(lg / c.get("generator_temperature", 1.0), 1).tolist()
         return p_raw, p, [dict(zip(self.generators, row)) for row in g]
 
-    @_on_inference_thread
-    def classify(self, img: Image.Image):
-        """P(AI) and generator probabilities for one decoded image (calibrated when a calibration is used)."""
-        _, x = self._prep(img)
-        _, p, g = self._scores(*self._forward(x[None])[:2])
-        return p[0], g[0]
-
-    @_on_inference_thread
-    def heatmap(self, img: Image.Image) -> Image.Image:
-        """Grad-CAM of the "AI" logit, drawn over the same center crop the model looked at."""
-        v, x = self._prep(img)
-        return overlay(v, self._forward(x[None], cam=True)[2])
-
     def _verdict(self, p_raw, p, gens, meta, facts):
         """Pixel verdict (calibrated), then fused with the file's own provenance metadata."""
         d = pixel_decision(p, gens, self.calib)

@@ -1,0 +1,49 @@
+# Stage 3: stage-2 data + fakes of the generators stage 2 caught least (Recraft, Ideogram, FLUX.2, Midjourney;
+# Rapidata + CommunityForensics commercial, written into data/raw/openfake) + 6 more OpenFake shards (more reals).
+# Run everything:                  python -m src.pipeline stage3
+# By hand:                         python -m src.train configs/stage3.yaml --init-from checkpoints/v2/best.pt
+# Resume after an interruption:    python -m src.train configs/stage3.yaml --resume
+# (Stage 2 = configs/config.yaml, stage 1 = configs/stage1.yaml.)
+
+# ---- Data: point these at where you extracted each dataset (leave "" to skip) ----
+data:
+  # Filled by `python -m src.download_data`  ->  <source>/<split>/<real|fake|generator>/
+  cifake: "data/raw/cifake"            # CIFAKE (full, 120k, 32x32)
+  genimage: "data/raw/genimage"        # Tiny-GenImage (35k, 8 generators)
+  artifact: "data/raw/artifact"        # ArtiFact subset (100k)
+  kaggle: "data/raw/kaggle"            # Kaggle "AI vs Human generated" (80k)
+  openfake: "data/raw/openfake"        # OpenFake core/train 34 of 608 shards + the stage-3 Rapidata / CommunityForensics fakes
+  openfake_test: "data/raw/openfake_test"      # OpenFake core/test: held-out generators (test only)
+  openfake_reddit: "data/raw/openfake_reddit"  # OpenFake reddit/test: in-the-wild images (test only)
+  own_test: "data/raw/own_test"        # YOUR images: own_test/{real,midjourney,dalle,stable_diffusion,...}/
+  manifest: "data/manifest_v3.csv"    # stage 2's data/manifest.csv stays as it was
+  val_percent: 5                       # used where a dataset has no val split
+  # Sampling weight per source (CIFAKE is 32x32 so weighted low; OpenFake has the modern generators, so high)
+  source_weights: {cifake: 0.3, genimage: 1.0, artifact: 1.0, kaggle: 1.0, openfake: 2.0}
+
+# ---- Model ----
+model:
+  backbone: "vit_base_patch16_clip_224.openai"   # or "efficientnet_b3" / "convnext_small"
+  pretrained: true
+  dropout: 0.2
+  drop_path: 0.1              # stochastic depth while training (regularization; off at inference)
+
+# ---- Training (tuned for an 8 GB GPU) ----
+train:
+  image_size: 224
+  batch_size: 32
+  epochs: 5                   # fine-tune: starts from the stage-2 model, which already knows the old data
+  lr_backbone: 1.0e-5
+  lr_heads: 1.0e-3
+  weight_decay: 0.05
+  no_decay_norm_bias: true    # no weight decay on biases / norm layers / position embedding / class token
+  ema_decay: 0.999            # also keep a moving average of the weights; the better of raw/EMA is saved
+  gen_class_balance: 0.5      # generator loss weights = (1/class share)^0.5: rare generators (Imagen, DALL-E) count more
+  gen_loss_weight: 0.5        # weight of the "which generator" loss vs the real/fake loss
+  robust_aug_prob: 0.7        # chance of resize / blur / noise / sharpen + JPEG / WebP re-save per training image
+  match_png_jpeg: true        # JPEG-compress PNG/WebP fakes like each source's real photos (format shortcut)
+  num_workers: 4
+  val_workers: 2              # validation loader workers: 4 more at each epoch end nearly hit Windows' memory limit
+  steps_per_epoch: 4000       # sampled steps per epoch (dataset is too big to sweep fully)
+  checkpoint: "checkpoints/v3/best.pt"
+  last_checkpoint: "checkpoints/v3/last.pt"   # full state saved every epoch, used by --resume

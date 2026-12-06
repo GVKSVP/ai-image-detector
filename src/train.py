@@ -154,7 +154,8 @@ def main(cfg_path="configs/config.yaml", resume=False, init_from=None):
         batch_size=tc["batch_size"], sampler=balanced_sampler(train_df, dc["source_weights"], n_samples),
         num_workers=tc["num_workers"], pin_memory=True, drop_last=True, persistent_workers=tc["num_workers"] > 0)
     val_loader = DataLoader(ManifestDataset(val_df, build_transforms(size, mean, std, False), match_jpeg=val_match),
-                            batch_size=tc["batch_size"] * 2, num_workers=tc["num_workers"], pin_memory=True)
+                            batch_size=tc["batch_size"] * 2, num_workers=tc.get("val_workers", tc["num_workers"]),
+                            pin_memory=True)
 
     opt = torch.optim.AdamW(param_groups(model, tc), weight_decay=tc["weight_decay"],
                             fused=device == "cuda")  # fused: one CUDA kernel per step, faster
@@ -265,7 +266,7 @@ def save_atomic(obj, path):
     training instead of crashing (this crash ended stage 1 at epoch 5 on 2026-12-05)."""
     tmp = f"{path}.tmp"
     torch.save(obj, tmp)
-    for attempt in range(20):
+    for _ in range(20):
         try:
             os.replace(tmp, path)
             return

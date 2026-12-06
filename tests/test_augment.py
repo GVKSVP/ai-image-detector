@@ -68,14 +68,6 @@ class TestMatchJpeg(unittest.TestCase):
         self.assertEqual(a.tobytes(), b.tobytes())
         self.assertEqual((a.mode, a.size), ("RGB", img.size))
 
-    def test_legacy_state(self):
-        m = MatchJpeg.__new__(MatchJpeg)
-        m.__setstate__({"qualities": [80, 90], "deterministic": True})
-        self.assertTrue(m.applies_to("a.png", "anything"))
-        self.assertFalse(m.applies_to("a.webp", "anything"))  # the old version handled PNG/BMP only
-        out = m(photo(), "a.png", "anything")
-        self.assertEqual(out.size, photo().size)
-
 
 class TestRandomCorruption(unittest.TestCase):
     def test_returns_pil_image(self):

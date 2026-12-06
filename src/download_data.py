@@ -7,9 +7,8 @@ artifacts are preserved. Each parquet shard is deleted after extraction.
 python -m src.download_data            # all datasets
 python -m src.download_data cifake     # just one
 python -m src.download_data openfake openfake_test openfake_reddit   # the OpenFake subsets
-python -m src.download_data openfake --from-end --avoid-log data/download_openfake.log
-    # helper: a 2nd process that takes shards from the END of the list and never touches the shard
-    # that the process writing that log is downloading, so both run at once without duplicates
+python -m src.download_data openfake --from-end
+    # a 2nd process that takes shards from the END of the list; shard claims keep the two apart
 
 Speed: each shard is fetched with DOWNLOAD_PARTS (default 8) parallel HTTP range requests and
 checked against its SHA-256 from the Hub. Resume: a shard counts as done when data/raw/<ds>/.done/<shard>
@@ -52,6 +51,10 @@ def _openfake_folder(r) -> str:
     return f"real_{_safe(r['model'])}" if r["label"] == "real" else _safe(r["model"])
 
 
+def _model_folder(r) -> str:  # fake-only sets labeled per image (Rapidata pairs, CommunityForensics)
+    return _safe(r.get("model") or r.get("model_name"))
+
+
 # name -> (repo, shard prefixes to fetch, split rename, function(row) -> folder name[, {prefix: max shards}])
 # A shard limit picks that many shards evenly spaced over the sorted list (OpenFake shards are shuffled,
 # so any subset is a fair mix of real photos and generators).
@@ -81,14 +84,35 @@ DATASETS = {
     # Test only: in-the-wild images from Reddit (platform compression, unknown generators). 1 of 5 shards.
     "openfake_reddit": ("ComplexDataLab/OpenFake", ("reddit/test-",), {},
                         lambda r: "real" if r["label"] == "real" else "fake", {"reddit/test-": 1}),
+    # ---- Stage 3: fakes of the generators stage 2 caught least (Recraft, Ideogram, FLUX.2, Midjourney) ----
+    # Rapidata human-preference sets (CDLA-permissive-2.0): every row holds 2 images, each labeled with
+    # its model (image1/model1, image2/model2); ~half are the set's own model, the rest ~20 other generators.
+    "rapidata_recraft": ("Rapidata/Recraft-v3-24-7-25_t2i_human_preference", ("data/train-",), {},
+                         _model_folder, {"data/train-": 20}),
+    "rapidata_ideogram": ("Rapidata/Ideogram-V2_t2i_human_preference", ("data/train-",), {},
+                          _model_folder, {"data/train-": 30}),
+    "rapidata_flux2": ("Rapidata/Flux-2-pro_t2i_human_preference", ("data/train-",), {},
+                       _model_folder, {"data/train-": 15}),
+    "rapidata_mj": ("Rapidata/700k_Human_Preference_Dataset_FLUX_SD3_MJ_DALLE3", ("data/train",), {},
+                    _model_folder, {"data/train": 8}),
+    # CommunityForensics commercial (CC-BY-4.0): Midjourney 5.2/6.1, Ideogram, Firefly, Imagen 3, DALL-E 2/3,
+    # FLUX. 2 files of 5.6 / 10.9 GB, one row group each (read as a stream, see extract).
+    "cf_commercial": ("OwensLab/CommunityForensics", ("data/commercial/",), {}, _model_folder),
+    # More OpenFake train shards: more real photos (LAION, Pexels) to balance the new fakes above.
+    "openfake_more2": ("ComplexDataLab/OpenFake", ("core/train-",), {}, _openfake_folder, lambda f: _openfake_more2(f)),
 }
 
-# Datasets written into another dataset's folder (they are extra shards of the same source).
-OUT_DIR = {"openfake_more": "openfake"}
+# Datasets written into another dataset's folder. Stage-3 fakes go into OpenFake's folder (source "openfake"),
+# so training balances them against OpenFake's real photos and MatchJpeg uses those photos' JPEG qualities.
+OUT_DIR = {"openfake_more": "openfake", "openfake_more2": "openfake", "rapidata_recraft": "openfake",
+           "rapidata_ideogram": "openfake", "rapidata_flux2": "openfake", "rapidata_mj": "openfake",
+           "cf_commercial": "openfake"}
 OPENFAKE_MORE = 8  # extra OpenFake train shards on top of the first 20 (~5.7 GB on disk each)
+OPENFAKE_MORE2 = 6  # stage 3: 6 more, never overlapping the 28 above
 
 # Only these columns are read while extracting (OpenFake also has long prompt/metadata columns).
-NEEDED_COLUMNS = {"image", "label", "model", "generator"}
+NEEDED_COLUMNS = {"image", "label", "model", "generator", "image_data", "model_name",
+                  "image1", "image2", "model1", "model2"}
 
 
 def ext_of(b: bytes) -> str:
@@ -101,22 +125,32 @@ def ext_of(b: bytes) -> str:
     return ".img"
 
 
+def _images(r: dict):
+    """(image, row) pairs of one parquet row: one image, or two for paired sets (image1/model1, image2/model2)."""
+    if "image1" in r:
+        for k in ("1", "2"):
+            yield r[f"image{k}"], {**r, "model": r[f"model{k}"]}
+    else:
+        yield r.get("image") or r.get("image_data"), r
+
+
 def extract(shard: Path, out_root: Path, split: str, folder_of, prefix: str) -> int:
     """Write every image of a parquet shard as <prefix>_<n>.<ext>; returns the image count."""
-    pf = pq.ParquetFile(shard)
+    # buffer_size: read the file as a stream, so a shard stored as one huge row group (CommunityForensics:
+    # 10.9 GB) is not loaded into RAM at once; small batches keep RAM low (images are ~1-2 MB)
+    pf = pq.ParquetFile(shard, buffer_size=1 << 24, pre_buffer=False)
     cols = [c for c in pf.schema_arrow.names if c in NEEDED_COLUMNS]
     n = 0
-    # small batches: OpenFake images average ~1-2 MB, keep RAM low while training runs
-    for batch in pf.iter_batches(batch_size=32, columns=cols):
-        for r in batch.to_pylist():
-            img = r["image"]
-            b = img["bytes"] if isinstance(img, dict) else img
-            if not b:
-                continue
-            d = out_root / split / folder_of(r)
-            d.mkdir(parents=True, exist_ok=True)
-            (d / f"{prefix}_{n:05d}{ext_of(b)}").write_bytes(b)
-            n += 1
+    for batch in pf.iter_batches(batch_size=16, columns=cols):
+        for row in batch.to_pylist():
+            for img, r in _images(row):
+                b = img["bytes"] if isinstance(img, dict) else img
+                if not b:
+                    continue
+                d = out_root / split / folder_of(r)
+                d.mkdir(parents=True, exist_ok=True)
+                (d / f"{prefix}_{n:05d}{ext_of(b)}").write_bytes(b)
+                n += 1
     return n
 
 
@@ -138,6 +172,14 @@ def _openfake_more(files):
     first = set(pick_evenly(files, {"core/train-": 20}))
     extra = [f for f in pick_evenly(files, {"core/train-": 40}) if f not in first]
     n = min(OPENFAKE_MORE, len(extra))
+    return [extra[int(k * len(extra) / n)] for k in range(n)]
+
+
+def _openfake_more2(files):
+    """OPENFAKE_MORE2 more OpenFake train shards, none of them among the 28 already used."""
+    used = set(pick_evenly(files, {"core/train-": 20})) | set(_openfake_more(files))
+    extra = [f for f in pick_evenly(files, {"core/train-": 40}) if f not in used]
+    n = min(OPENFAKE_MORE2, len(extra))
     return [extra[int(k * len(extra) / n)] for k in range(n)]
 
 
@@ -260,15 +302,6 @@ def claim(marker: Path) -> bool:
     return True
 
 
-def other_current(log_path, name):
-    """The shard file another process started last (= is working on, until its marker exists), from its log."""
-    try:
-        hits = re.findall(rf"\[{re.escape(name)}\] \d+/\d+ downloading (\S+)", Path(log_path).read_text(errors="ignore"))
-    except OSError:
-        return None
-    return hits[-1] if hits else None
-
-
 def lfs_sha256(sibling):
     lfs = getattr(sibling, "lfs", None)
     if lfs is None:
@@ -276,7 +309,7 @@ def lfs_sha256(sibling):
     return lfs.get("sha256") if isinstance(lfs, dict) else getattr(lfs, "sha256", None)
 
 
-def fetch(name: str, from_end=False, avoid_log=None):
+def fetch(name: str, from_end=False):
     repo, prefixes, rename, folder_of, *opt = DATASETS[name]
     out = RAW / OUT_DIR.get(name, name)
     done_dir = out / ".done"
@@ -292,17 +325,15 @@ def fetch(name: str, from_end=False, avoid_log=None):
     if from_end:
         order.reverse()
     for i, f in order:
-        marker = done_dir / Path(f).name
+        # stage-3 sets share OpenFake's folder: their names start with the dataset name, so neither the
+        # markers nor the image files can collide with OpenFake's (which keep their old names)
+        tag = Path(f).stem if name.startswith("openfake") else f"{name}-{Path(f).stem}"
+        marker = done_dir / f"{tag}.parquet"
         state = marker_state(marker)
         if state == "stale":  # a crashed run claimed it: redo (same file names, so no duplicates)
             print(f"[{name}] {i}/{len(files)} was left unfinished by a stopped process, redoing", flush=True)
             marker.unlink(missing_ok=True)
         elif state != "missing":
-            continue
-        # The process writing avoid_log may be an older version that marks a shard only when it is
-        # finished: never take the shard it is downloading. It checks the marker right before it logs
-        # a shard, so after claiming, wait and look again in case it started this one just before us.
-        if avoid_log and other_current(avoid_log, name) == f:
             continue
         # disk guard: the shard and its extracted images both exist until the shard is deleted, plus a margin
         need, free = 2 * nbytes.get(f, 0) + 10e9, shutil.disk_usage(out).free
@@ -312,17 +343,12 @@ def fetch(name: str, from_end=False, avoid_log=None):
                              f"{need / 1e9:.1f} GB needed. Free some space and run again (finished shards are kept).")
         if not claim(marker):
             continue
-        if avoid_log:
-            time.sleep(5)
-            if other_current(avoid_log, name) == f:
-                marker.unlink(missing_ok=True)
-                continue
         try:
-            split = Path(f).name.split("-")[0]
+            split = re.match(r"[a-z]*", Path(f).name).group(0) or "train"  # train-..., train_0001-..., HFCF_... (no split)
             split = rename.get(split, split)
             print(f"[{name}] {i}/{len(files)} downloading {f}", flush=True)
             local = download(repo, f, tmp_dir, sha.get(f))
-            n = extract(local, out, split, folder_of, Path(f).stem)
+            n = extract(local, out, split, folder_of, tag)
             local.unlink()
             marker.write_text("done")
             print(f"[{name}]   extracted {n:,} images", flush=True)
@@ -335,7 +361,6 @@ def fetch(name: str, from_end=False, avoid_log=None):
 
 if __name__ == "__main__":
     argv = sys.argv[1:]
-    avoid = argv[argv.index("--avoid-log") + 1] if "--avoid-log" in argv else None
-    names = [a for a in argv if not a.startswith("--") and a != avoid]
+    names = [a for a in argv if not a.startswith("--")]
     for n in (names or DATASETS):
-        fetch(n, from_end="--from-end" in argv, avoid_log=avoid)
+        fetch(n, from_end="--from-end" in argv)
