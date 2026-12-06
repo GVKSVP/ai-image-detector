@@ -8,6 +8,7 @@ import io
 import os
 import re
 
+import pandas as pd
 import requests
 import streamlit as st
 from PIL import Image
@@ -44,10 +45,10 @@ def fmt(v) -> str:
     return str(v)
 
 
-def ask(raw: bytes, name: str, **params) -> dict:
-    """POST the file to /analyze. On any failure show a clear error and stop the page."""
+def ask(raw: bytes, name: str, path: str = "/analyze", **params) -> dict:
+    """POST the file to the API (/analyze or /analyze/video). On any failure show a clear error and stop the page."""
     try:
-        r = requests.post(f"{API}/analyze", params=params, files={"file": (name, raw)}, timeout=120)
+        r = requests.post(f"{API}{path}", params=params, files={"file": (name, raw)}, timeout=300)
     except requests.RequestException as e:
         st.error(f"Cannot reach the detector API at {API} ({type(e).__name__}). Start it first: uvicorn api.main:app")
         st.stop()
@@ -162,8 +163,35 @@ mode = st.radio("Alert level", list(MODES), index=1, format_func=MODES.get, hori
                 help="Cautious says AI-generated only when very sure (for accusing someone, publishing). "
                      "Sensitive flags more AI images but also more real photos (for screening). "
                      "The cut-offs are fitted on validation images.")
-up = st.file_uploader("Upload an image", type=["jpg", "jpeg", "png", "webp"])
-if up:
+VIDEO_TYPES = ["mp4", "m4v", "mov", "webm", "avi", "mkv"]
+
+
+def show_video(raw: bytes, name: str):
+    c1, c2 = st.columns([1, 1])
+    with c2:
+        with st.spinner("Sampling frames and analyzing..."):
+            res = ask(raw, name, path="/analyze/video", mode=mode, n_frames=16)
+        show_verdict(res)
+    with c1:
+        st.video(raw)
+        v = res.get("video") or {}
+        st.caption(f"{v.get('width')}×{v.get('height')}, {v.get('duration_s')} s at {v.get('fps')} fps, codec "
+                   f"{plain(v.get('codec') or '?')}; {v.get('frames_sampled')} frames analyzed")
+    frames = res.get("frames") or []
+    if frames:
+        st.subheader("AI score over the video")
+        t = [f["time_s"] if f["time_s"] is not None else i for i, f in enumerate(frames)]
+        st.line_chart(pd.DataFrame({"P(AI) per frame": [f["prob_ai"] for f in frames]}, index=pd.Index(t, name="seconds")))
+        st.caption("Each point is one sampled frame scored like an image. A bump means that part may be "
+                   "generated or edited. Tested on synthetic clips only so far: treat video verdicts with care.")
+    show_metadata(res.get("metadata") or {})
+    st.caption(f"Server time: {res.get('timings_ms', {}).get('total', 0):.0f} ms" + (" (cached)" if res.get("cached") else ""))
+
+
+up = st.file_uploader("Upload an image or a video", type=["jpg", "jpeg", "png", "webp"] + VIDEO_TYPES)
+if up and up.name.rsplit(".", 1)[-1].lower() in VIDEO_TYPES:
+    show_video(up.getvalue(), up.name)
+elif up:
     raw = up.getvalue()
     c1, c2 = st.columns([1, 1])
     with c2:  # the verdict first: one quick model pass

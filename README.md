@@ -7,6 +7,7 @@ Give it an image and it tells you:
 - **Where:** a **whole-image scan** looks at the center, its mirror image and a 3 × 3 grid of tiles, and the **AI map** colors each part of the picture from green (real) to red (AI), so an edited or pasted-in region stands out.
 - **Why**, in several ways: a **Grad-CAM** heatmap of the regions that drove the AI score, the image's **frequency (FFT) spectrum** (AI images often show grid or star patterns there), a **metadata check** (camera EXIF, XMP / IPTC digital source type, generation parameters in PNG text, C2PA Content Credentials), and a **survival test** (is the verdict the same after JPEG 50, resizing and blur?).
 - **How sure:** confidence is calibrated, scores in the unreliable middle range give **"Uncertain"**, and an AI image that matches no known generator family is called **"unknown"** generator instead of a forced guess. A strong AI declaration in the file's own metadata (C2PA / IPTC) overrides the pixels; camera EXIF never does. **C2PA Content Credentials are verified cryptographically** against the official C2PA trust list, so credentials copied onto another image are caught instead of believed. Three **alert levels** (cautious / balanced / sensitive) trade false alarms against missed AI images, with the rates measured for each.
+- **Videos too:** frames spread over the clip are scored like images, combined into one verdict, and shown as an AI score over time; a video's own C2PA Content Credentials (Sora, Veo, ...) are verified the same way.
 - **Learns from you:** teach it a **new generator from ~20 example images** without retraining (fingerprints), and send **corrections** ("this verdict is wrong") that the next training run learns from.
 
 It is trained to keep working on images that were **JPEG- or WebP-compressed, resized, blurred, sharpened or noisy**, as happens on social media.
@@ -240,12 +241,13 @@ streamlit run app/streamlit_app.py    # UI:  http://localhost:8501
 ```
 
 - **Which model:** the `CHECKPOINT` environment variable if it is set. Otherwise `train.checkpoint` from `configs/config.yaml` (`checkpoints/v2/best.pt`) if that file exists, otherwise `checkpoints/best.pt`. Class names come from the checkpoint.
-- **UI → API:** the UI sends images to `API_URL` (default `http://127.0.0.1:8000`) and accepts JPG, PNG and WebP. Streamlit listens on all network interfaces by default; add `--server.address 127.0.0.1` to keep it on your machine.
+- **UI → API:** the UI sends images to `API_URL` (default `http://127.0.0.1:8000`) and accepts JPG, PNG and WebP images and MP4, MOV, WebM, AVI and MKV videos. Streamlit listens on all network interfaces by default; add `--server.address 127.0.0.1` to keep it on your machine.
 - **API:**
   - `GET /health` returns `{"ok": true, "device": ..., "model": {"checkpoint", "epoch", "calibrated", "scan_available", "scan_default", "expert"}}`. A 503 from `/feedback` means the server's feedback folder is not writable.
   - `POST /analyze` takes the image in the multipart field `file` (max 25 MB). It returns `verdict` (`AI-generated`, `Real` or `Uncertain`), `prob_ai` (calibrated), `prob_ai_raw`, `prob_ai_final` (after metadata), `pixel_verdict`, `likely_generator` (null for real images, `unknown` when no known family fits), `generator_probs`, `basis` (`pixels`, `metadata+pixels` or `verified-c2pa+pixels`), `reasons` (plain-English lines), `metadata`, `image` (format, size, JPEG quality), `model`, `timings_ms` and `cached`; `scan` (`tiles`: P(AI) of the 9 tiles, row by row) when the whole-image scan ran; `custom_generator` when you taught it generators.
   - Options: `explain=true` (default) adds `gradcam_<fmt>` and `spectrum_<fmt>` (base64) and `stability` (P(AI) after each corruption, the survival test); `explain=false` is the fast path. `image_format=png` (default) or `jpeg` (much faster and smaller). With the scan, `explain=true` also adds the AI map `ai_map_<fmt>`. `scan=true` or `false` (default: the server's `SCAN` setting; `auto` = on with a GPU, off on a CPU). `mode=cautious`, `balanced` (default) or `sensitive`: the alert level (section 4); the result's `mode` is the level used (balanced if the calibration has none).
   - `POST /analyze/batch` takes up to 16 files in the field `files` and scores them in one model pass (no explanation images); `scan` and `mode` as above.
+  - `POST /analyze/video` takes a video in the field `file` (max 200 MB; MP4 / MOV / WebM / AVI / MKV, whatever OpenCV's bundled FFmpeg decodes). Options `n_frames` (2–64, default 16), `scan`, `mode`. It returns the same verdict fields as `/analyze` plus `video` (frames, fps, duration, size, codec) and `frames` (`time_s`, `prob_ai`, `verdict` per sampled frame). See "Videos" below.
   - `GET /generators` lists the generators taught by example, `POST /generators/reload` re-reads `data/custom_generators/`, `POST /feedback` saves a correction (sections above).
   - Repeated uploads are answered from a small cache (SHA-256 of the bytes). Errors: 413 for files over 25 MB, 400 if the file is not a readable image.
   ```bash
@@ -253,6 +255,17 @@ streamlit run app/streamlit_app.py    # UI:  http://localhost:8501
   ```
 - Without the scan, the model judges the central square of the image: the short side is resized to 224 px, then the center is cropped. The Grad-CAM heatmap is always drawn over that central square. The spectrum is computed on a 512 × 512 crop from the center of the image at its own resolution, because resizing would hide the fine periodic traces generators leave. Metadata is only a hint, because it is easy to strip or fake.
 - **Speed** (RTX 5060 Laptop GPU, fp16, measured with the final model): a verdict takes 16–67 ms inside the predictor (15–85 ms through the API), or 25–83 ms with the whole-image scan. With explanations and the survival test (`image_format=jpeg`) it takes 25–130 ms, or 115–240 ms with the scan and the AI map. Decoding a large photo is a big part of it (28–40 ms for a 1024 px PNG or a 20 MP JPEG). Verdict and Grad-CAM come from one model pass. The UI shows the verdict first and the explanations after. `python -m src.benchmark` measures each step. The API runs one warm-up pass when it starts, so the first request is as fast as the rest. It uses under 2 GB of GPU memory.
+
+### Videos
+
+`n_frames` frames are taken evenly from the clip (skipping the first and last 2 %, where fades and title cards sit), downscaled to at most 1,280 px, and scored in one batch with the image model. The video's score is the mean of the frames' calibrated logits, so the image cut-offs and alert levels apply unchanged. Two extra rules:
+
+- If most frames look real but at least 2 frames (and at least 10 % of them) look AI-generated on their own, the verdict is **Uncertain**, with the times of those frames: the clip may be partly generated or edited. One frame alone is within the false-alarm rate.
+- When the frame scores spread widely, a reason line says where the score is highest.
+
+The video's own C2PA Content Credentials are checked as for images (`provenance.inspect_video`); no other video metadata is read.
+
+**Limits:** the model was trained on still images, not on video frames, and video tests so far used synthetic clips (photos and generated stills panned across, encoded with OpenCV's `mp4v`): a generated still → AI 0.99, a real photo → Real 0.02, 1 s of generated footage inside a real clip → a visible bump (0.36, 0.61) but a "Real" verdict at 16 frames. Real generated video (motion, temporal codecs) is not yet measured; treat video verdicts as a first look. Speed: ~1 s for 16 frames of 960 × 540 on the GPU (decoding ~0.2–0.4 s).
 
 **Docker / Hugging Face Space:** see [deploy/README_DEPLOY.md](deploy/README_DEPLOY.md) (CPU and GPU images, `docker compose up --build`, one-port Space). Weights are never inside the image.
 
@@ -330,6 +343,7 @@ src/predictor.py        inference, Grad-CAM, FFT spectrum, survival test, calibr
 src/benchmark.py        latency of each step
 src/provenance.py       file metadata: EXIF, XMP / IPTC source type, PNG generation parameters, C2PA verification
 src/fingerprints.py     teach a new generator from example images (fingerprint bank)
+src/video.py            video: frame sampling, combining frame scores
 src/expert.py           second expert: native-resolution noise model and its combination with the main model
 api/main.py             FastAPI backend
 app/streamlit_app.py    Streamlit UI

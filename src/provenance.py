@@ -17,6 +17,7 @@ revocation (OCSP) or remote-manifest fetch, so an upload never causes a network 
   unverifiable  the signature can't be confirmed (e.g. certificate expired with no trusted timestamp)
   tampered      pixels or claims changed after signing, or the credentials were copied from another file
   unreadable / not_checked   the library could not parse it / is not installed
+  absent        (videos, see inspect_video) the file has no C2PA manifest
 """
 import io
 import json
@@ -326,8 +327,8 @@ def verify_c2pa(raw: bytes) -> dict:
         with _c2pa_lock:
             j = json.loads(mod.Reader("", io.BytesIO(raw), context=ctx).json())
         am = j["manifests"][j["active_manifest"]]
-    except Exception:
-        out["status"] = "unreadable"
+    except Exception as e:
+        out["status"] = "absent" if "ManifestNotFound" in type(e).__name__ + str(e) else "unreadable"
         return out
     sig = am.get("signature_info") or {}
     gen = am.get("claim_generator") or next((g.get("name") for g in am.get("claim_generator_info") or [] if g.get("name")), None)
@@ -371,6 +372,41 @@ def _c2pa_line(v: dict) -> str:
     if v["status"] == "unreadable":
         return "C2PA data present but unreadable: not verified"
     return "C2PA signature NOT verified (the c2pa library is not installed)"
+
+
+def inspect_video(raw: bytes) -> dict:
+    """Provenance of a video file: only its C2PA manifest (verified as for images). Same keys as
+    inspect(). Never raises."""
+    r = _empty()
+    try:
+        v = verify_c2pa(raw)
+        c2 = r["c2pa"]
+        if v["status"] == "absent" or (v["status"] == "not_checked" and b"c2pa" not in raw[:1 << 26]):
+            r["evidence"].append("No C2PA Content Credentials in the video (most apps and sites strip them).")
+            return r
+        c2.update(present=True, verification=v, claim_generator=v["claim_generator"],
+                  verified=v["status"] == "trusted")
+        r["c2pa_marker"] = True
+        low = (v["source_type"] or "").lower()
+        c2["declares_ai"] = True if low in AI_SOURCE_TYPES else False if low == "digitalcapture" else None
+        r["source_type"] = v["source_type"]
+        r["evidence"] += [f"C2PA Content Credentials present (made by: {v['claim_generator'] or 'unknown tool'})",
+                          _c2pa_line(v)]
+        gen = _gen_from_text(" ".join(filter(None, [v["claim_generator"], v["signer"], v["signed_by"]])))
+        if c2["declares_ai"] and v["status"] == "tampered":
+            r["points_to"], r["strength"] = "ai", "weak"
+            r["evidence"].append("The broken Content Credentials declare AI generation: treated as a weak hint only")
+        elif c2["declares_ai"] and v["status"] in ("trusted", "valid", "unverifiable"):
+            r["points_to"], r["strength"] = "ai", "verified" if c2["verified"] else "strong"
+            r["generator_hint"] = gen if gen in GENERATORS and gen != "real" else None
+            r["evidence"].append("The Content Credentials declare the video as AI-generated"
+                                 + (" (verified)" if c2["verified"] else ""))
+        elif c2["declares_ai"] is False and c2["verified"]:
+            r["points_to"], r["strength"] = "real", "verified"
+            r["evidence"].append("The verified Content Credentials declare a camera capture")
+    except Exception:
+        pass
+    return r
 
 
 def update_trust_list(dest: Path = TRUST_DIR) -> list:

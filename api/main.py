@@ -22,7 +22,7 @@ from typing import Literal
 
 import yaml
 from PIL import Image
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 
 from src.labels import GENERATORS
 from src.predictor import Predictor, describe_error
@@ -30,6 +30,7 @@ from src.predictor import Predictor, describe_error
 log = logging.getLogger(__name__)
 MAX_BYTES = 25 * 1024 * 1024
 MAX_BATCH = 16
+MAX_VIDEO_BYTES = 200 * 1024 * 1024
 FEEDBACK_DIR = Path(os.getenv("FEEDBACK_DIR", "data/raw/feedback/train"))  # a training source (configs/stage3.yaml)
 
 
@@ -164,6 +165,34 @@ def feedback(file: UploadFile = File(...), label: Literal["real", "ai"] = Form(.
         log.warning("feedback not saved: %s is not writable (%r)", FEEDBACK_DIR, e)
         raise HTTPException(503, "Corrections can't be saved on this server (its feedback folder is not writable)")
     return {"saved": f"{folder}/{digest}{ext}", "total": sum(1 for _ in FEEDBACK_DIR.glob("*/*.*"))}
+
+
+@app.post("/analyze/video")
+def analyze_video(file: UploadFile = File(...), n_frames: int = Query(16, ge=2, le=64), scan: bool | None = None,
+                  mode: Mode = "balanced"):
+    """A video (MP4 / MOV / WebM / AVI / MKV, max 200 MB): n_frames frames spread over it are scored like
+    images and combined, and the video's own C2PA Content Credentials are verified. Returns the /analyze
+    keys (verdict, prob_ai, likely_generator, reasons, metadata, mode, ...) plus "video" (duration, fps,
+    size, codec, frames sampled) and "frames" (time_s, prob_ai, verdict per sampled frame)."""
+    t0 = time.perf_counter()
+    raw = file.file.read(MAX_VIDEO_BYTES + 1)
+    if len(raw) > MAX_VIDEO_BYTES:
+        raise HTTPException(413, "Video larger than 200 MB")
+    scan = predictor.use_scan(scan)
+    key = ("video",) + _key(raw, False, None, scan, mode) + (n_frames,)
+    hit = cache.get(key)
+    if hit is not None:
+        return {**hit, "cached": True, "timings_ms": {"total": round((time.perf_counter() - t0) * 1000, 1)}}
+    try:
+        result = predictor.predict_video(raw, n_frames=n_frames, scan=scan, mode=mode)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        log.warning("video failed: %r", e)
+        raise HTTPException(400, "Could not process the video")
+    result["cached"] = False
+    cache.put(key, result)
+    return result
 
 
 @app.post("/analyze/batch")

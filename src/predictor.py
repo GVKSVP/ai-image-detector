@@ -582,18 +582,25 @@ class Predictor:
     @_on_inference_thread
     def predict_batch(self, raws: list, scan=None, mode=None) -> list:
         """Verdicts for several files with batched model passes (no explanation images). A file that
-        can't be read gets {"error": message} in its place."""
+        can't be read gets {"error": message} in its place. An item may also be a decoded PIL image
+        (a video frame): it has no file metadata."""
         scan = self.use_scan(scan)
         k = SCAN_VIEWS if scan else 1
         calib = self.scan_calib if scan else self.calib
-        metas = [self.pool.submit(lambda r=r: (provenance.inspect(r), image_facts(r))) for r in raws]
+
+        def meta_of(r):
+            if isinstance(r, Image.Image):
+                return {}, {"format": "frame", "width": r.width, "height": r.height}
+            return provenance.inspect(r), image_facts(r)
+
+        metas = [self.pool.submit(meta_of, r) for r in raws]
 
         use_expert = scan and self.expert is not None
         ex_in = {}
 
         def prep(raw):
             try:
-                img = open_rgb(io.BytesIO(raw))
+                img = raw if isinstance(raw, Image.Image) else open_rgb(io.BytesIO(raw))
                 x = torch.stack(self._inputs(img, scan))
                 if use_expert:
                     ex_in[id(x)] = self._expert_inputs(img)
@@ -627,3 +634,52 @@ class Predictor:
                 if scan:
                     out[i]["scan"] = {"views": SCAN_VIEWS, "tile_names": list(TILE_NAMES), "tiles": tiles[n]}
         return out
+
+    def _decision_calib(self, scan, mode):
+        """The calibration a batch with these settings decides with (scan section, expert band, alert level)."""
+        calib = self.scan_calib if scan else self.calib
+        if scan and self.expert is not None:
+            calib = {**calib, "binary_temperature": 1.0, "uncertain_band": self.expert_fit["uncertain_band"],
+                     "modes": self.expert_fit.get("modes")}
+        return with_mode(calib, mode)
+
+    def predict_video(self, raw: bytes, n_frames=16, scan=None, mode=None) -> dict:
+        """One answer for a video: n_frames spread over it, scored in one batch, combined (mean of the
+        frames' calibrated logits), then fused with the video's own C2PA Content Credentials. Decoding
+        runs on the calling thread; only the model pass uses the inference thread."""
+        from src import video
+        t0 = time.perf_counter()
+        meta_job = self.pool.submit(provenance.inspect_video, raw)
+        frames, info = video.read_frames(raw, n_frames)
+        times = {"decode": _ms(t0)}
+        t = time.perf_counter()
+        scan = self.use_scan(scan)
+        res = self.predict_batch([f for _, f in frames], scan=scan, mode=mode)
+        times["model"] = _ms(t)
+        calib, used = self._decision_calib(scan, mode)
+        p, gens = video.combine(res)
+        meta = meta_job.result()
+        out = self._verdict(p, p, gens, meta, {"width": info["width"], "height": info["height"]}, calib)
+        out.pop("prob_ai_raw")
+        ts = [tt for tt, _ in frames]
+        out["reasons"].insert(1 if out["basis"] == "pixels" else len(out["reasons"]),
+                              video.frame_reason(ts, [r["prob_ai"] for r in res], [r["verdict"] for r in res]))
+        out["reasons"] = [r.replace("rates this image", "rates this video") for r in out["reasons"]]
+        probs = [r["prob_ai"] for r in res]
+        if len(probs) >= 3 and max(probs) - min(probs) > 0.5:  # the mean is clear, the frames are not
+            out["reasons"] = [r for r in out["reasons"] if not r.startswith("That is a clear call")]
+        hits = video.partly_ai(ts, [r["verdict"] for r in res])
+        if out["verdict"] == "Real" and hits:  # most of it looks real, but some parts don't
+            when = ", ".join(f"{h:.1f} s" for h in hits[:5] if h is not None)
+            out.update(verdict="Uncertain", likely_generator=None)
+            out["reasons"].insert(0, f"Parts look AI-generated ({len(hits)} sampled frames"
+                                     + (f", around {when}" if when else "") + "), although most of the video "
+                                     "looks real: it may be partly generated or edited.")
+        self._mode(out, used, calib)
+        out["model"]["scan"] = scan
+        out["video"] = info
+        out["frames"] = [{"time_s": None if tt is None else round(tt, 2), "prob_ai": r["prob_ai"],
+                          "verdict": r["verdict"]} for tt, r in zip(ts, res)]
+        out["timings_ms"] = {**times, "total": _ms(t0)}
+        return out
+
