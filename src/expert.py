@@ -259,7 +259,7 @@ def fuse(cfg_path="configs/config.yaml", main_ckpt=None, split="val", sources=No
     from sklearn.metrics import roc_auc_score
     from sklearn.model_selection import cross_val_predict
 
-    from src.calibrate import choose_band, sigmoid
+    from src.calibrate import choose_band, fit_modes, print_modes, sigmoid
 
     ec, cfg = config(cfg_path)
     main_ckpt = main_ckpt or cfg["train"]["checkpoint"]
@@ -324,6 +324,9 @@ def fuse(cfg_path="configs/config.yaml", main_ckpt=None, split="val", sources=No
                                                fused=("fused", lambda v: (v > thr_f).mean()))
         print("\nAI caught per generator at 3% reals flagged (main -> fused):")
         print(g.to_string(float_format=lambda v: f"{v:.2f}"))
+        if ex.get("modes"):
+            print("\nAlert levels with the expert (cut-offs fitted on val):")
+            print_modes(ex["modes"], p_f, y, label="  ")
         return
     lr = LogisticRegression(C=10.0)
     p_cv = cross_val_predict(lr, X, y, cv=5, method="predict_proba")[:, 1]  # honest: each image scored by a fit without it
@@ -334,7 +337,8 @@ def fuse(cfg_path="configs/config.yaml", main_ckpt=None, split="val", sources=No
     use = gain >= 0.002
     calib["expert"] = {"checkpoint": Path(ec["checkpoint"]).as_posix(), "expert_epoch": ck.get("epoch"),
                        "weights": [float(w) for w in lr.coef_[0]], "bias": float(lr.intercept_[0]),
-                       "uncertain_band": band, "use": bool(use), "val_auc_gain": round(gain, 4),
+                       "uncertain_band": band, "modes": fit_modes(p_cv, y, band), "use": bool(use),
+                       "val_auc_gain": round(gain, 4),
                        "metrics": {"val_cv": rows, "band": band_stats}}
     calib_path.write_text(json.dumps(calib, indent=2))
     print(f"weights main {lr.coef_[0][0]:.3f}, expert {lr.coef_[0][1]:.3f}, bias {lr.intercept_[0]:.3f}; "

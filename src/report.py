@@ -18,7 +18,7 @@ import pandas as pd
 from src.labels import GENERATORS, IGNORE
 
 COND_ORDER = ["clean", "jpeg_90", "jpeg_70", "jpeg_50", "webp_75", "resize_0.5", "resize_0.25",
-              "blur_1.0", "jpeg_70+resize_0.5"]
+              "blur_1.0", "jpeg_70+resize_0.5", "screenshot", "screenshot_600+jpeg_80", "rephoto"]
 SOURCE_NOTES = {
     "cifake": "32x32 images, SD 1.4 vs real",
     "artifact": "many older generators, 200x200",

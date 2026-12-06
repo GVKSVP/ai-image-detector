@@ -60,6 +60,7 @@ GENERATOR_NAMES = {"stable_diffusion": "Stable Diffusion", "midjourney": "Midjou
 # compresses it), and looks the same for these visualizations.
 TILE_NAMES = ("top-left", "top", "top-right", "left", "center", "right", "bottom-left", "bottom", "bottom-right")
 SCAN_VIEWS = 11  # center, mirror, 9 tiles
+MODES = ("cautious", "balanced", "sensitive")  # alert levels, fitted by src.calibrate (see fit_modes there)
 IMAGE_FORMATS = {"png": {"format": "PNG"}, "jpeg": {"format": "JPEG", "quality": 90}}
 
 
@@ -115,12 +116,47 @@ def load_calibration(ckpt_path, ck):
     if not valid:
         log.warning("ignoring %s: invalid temperature, threshold or band", path.name)
         return None
+    for sec in (c, c.get("scan") or {}, c.get("expert") or {}):
+        if sec.get("modes") is not None and not _valid_modes(sec["modes"]):
+            log.warning("ignoring the alert levels in %s: invalid", path.name)
+            sec.pop("modes")
     sc = c.get("scan")
     if sc is not None and not (sc.get("binary_temperature", 0) > 0 and sc.get("generator_temperature", 0) > 0
                                and sc.get("views") == SCAN_VIEWS):
         log.warning("ignoring the scan section of %s: invalid", path.name)
         c.pop("scan")
     return c
+
+
+def _valid_modes(modes) -> bool:
+    try:
+        return all(0 < m["threshold"] < 1 and m["uncertain_band"][0] <= m["uncertain_band"][1]
+                   for m in modes.values())
+    except (TypeError, KeyError, IndexError, AttributeError):
+        return False
+
+
+def with_mode(calib, mode=None):
+    """(calibration with the alert level's cut-offs, the level used). A level the calibration doesn't
+    have (no calibration, or one fitted before alert levels existed) falls back to balanced."""
+    m = ((calib or {}).get("modes") or {}).get(mode) if mode not in (None, "balanced") else None
+    if m is None:
+        return calib, "balanced"
+    return {**calib, "threshold": m["threshold"], "uncertain_band": m["uncertain_band"], "mode_fit": m}, mode
+
+
+def mode_reason(mode, calib):
+    m = (calib or {}).get("mode_fit")
+    if mode == "balanced" or not m:
+        return None
+    v = m.get("val", {})
+    what = "few false alarms" if mode == "cautious" else "catching more AI images"
+    line = (f"Alert level '{mode}' ({what}): AI-generated from {m['threshold']:.0%}, "
+            f"Uncertain from {m['uncertain_band'][0]:.0%}.")
+    if "real_flagged_ai" in v:
+        line += (f" In validation it flagged {v['real_flagged_ai']:.1%} of real photos "
+                 f"and caught {v['ai_caught']:.0%} of AI images.")
+    return line
 
 
 def pixel_decision(p_ai: float, gens: dict, calib=None) -> dict:
@@ -300,7 +336,8 @@ class Predictor:
         self.scan_default = self.amp if scan_default is None else bool(scan_default)
         self.info = {"checkpoint": _shown_path(ckpt_path), "epoch": ck.get("epoch"),
                      "calibrated": self.calib is not None, "scan_available": self.scan_calib is not None,
-                     "scan_default": self.scan_calib is not None and self.scan_default}
+                     "scan_default": self.scan_calib is not None and self.scan_default,
+                     "modes_available": bool((self.calib or {}).get("modes"))}
         self.lock = threading.Lock()  # one model call at a time: the Grad-CAM hook sits on the shared model
         self.runner = ThreadPoolExecutor(1, thread_name_prefix="inference")  # see _on_inference_thread
         self.pool = ThreadPoolExecutor(workers, thread_name_prefix="predictor")  # long-lived helper threads
@@ -436,6 +473,13 @@ class Predictor:
             line += " The pixels say real, so the verdict stays; treat it as a hint."
         out["reasons"].insert(0, line)
 
+    @staticmethod
+    def _mode(out, mode, calib):
+        out["mode"] = mode
+        line = mode_reason(mode, calib)
+        if line:
+            out["reasons"].append(line)
+
     def _verdict(self, p_raw, p, gens, meta, facts, calib=None):
         """Pixel verdict (calibrated), then fused with the file's own provenance metadata."""
         calib = calib if calib is not None else self.calib
@@ -460,12 +504,14 @@ class Predictor:
         }
 
     @_on_inference_thread
-    def predict(self, raw: bytes, img: Image.Image = None, explain=False, image_format="png", scan=None):
+    def predict(self, raw: bytes, img: Image.Image = None, explain=False, image_format="png", scan=None,
+                mode=None):
         """Everything the API returns for one file. explain=True adds the Grad-CAM and spectrum images
         (base64, keys gradcam_<format> / spectrum_<format>) and the survival test, in the same model pass.
         raw: the file bytes. img: the decoded image, if the caller has it.
         scan: whole-image scan (None = whenever its calibration exists); adds "scan" (tile scores) and,
-        with explain, the AI map image (ai_map_<format>)."""
+        with explain, the AI map image (ai_map_<format>).
+        mode: alert level, one of MODES (None = balanced); "mode" in the result is the level used."""
         scan = self.use_scan(scan)
         k = SCAN_VIEWS if scan else 1
         calib = self.scan_calib if scan else self.calib
@@ -497,8 +543,10 @@ class Predictor:
         lb, lg = lb.view(-1, k).mean(1), lg.view(-1, k, lg.shape[-1]).mean(1)  # mean logit per image
         if use_expert:
             fused, ze = self._combine(lb, torch.stack([j.result() for j in imgs_job]))
-            calib = {**calib, "binary_temperature": 1.0, "uncertain_band": self.expert_fit["uncertain_band"]}
+            calib = {**calib, "binary_temperature": 1.0, "uncertain_band": self.expert_fit["uncertain_band"],
+                     "modes": self.expert_fit.get("modes")}
             lb_main, lb = lb, fused  # the combination is already calibrated (logistic regression)
+        calib, mode = with_mode(calib, mode)
         p_raw, p, gens = self._scores(lb, lg, calib)
         if use_expert:
             p_raw = torch.sigmoid(lb_main).tolist()
@@ -506,6 +554,7 @@ class Predictor:
         (meta, facts), times["metadata"] = meta_job.result()
         out = self._verdict(p_raw[0], p[0], gens[0], meta, facts, calib)
         self._custom(out, feats[0])
+        self._mode(out, mode, calib)
         out["model"]["scan"] = scan
         if scan:
             out["scan"] = {"views": SCAN_VIEWS, "tile_names": list(TILE_NAMES), "tiles": tiles}
@@ -531,7 +580,7 @@ class Predictor:
         return out
 
     @_on_inference_thread
-    def predict_batch(self, raws: list, scan=None) -> list:
+    def predict_batch(self, raws: list, scan=None, mode=None) -> list:
         """Verdicts for several files with batched model passes (no explanation images). A file that
         can't be read gets {"error": message} in its place."""
         scan = self.use_scan(scan)
@@ -563,14 +612,17 @@ class Predictor:
             lb_mean, lg_mean = lb.view(-1, k).mean(1), lg.view(-1, k, lg.shape[-1]).mean(1)
             if use_expert:
                 fused, _ = self._combine(lb_mean, torch.stack([ex_in[id(xs[i])] for i in ok]))
-                calib = {**calib, "binary_temperature": 1.0, "uncertain_band": self.expert_fit["uncertain_band"]}
+                calib = {**calib, "binary_temperature": 1.0, "uncertain_band": self.expert_fit["uncertain_band"],
+                         "modes": self.expert_fit.get("modes")}
                 p_raw, p, gens = self._scores(fused, lg_mean, calib)
                 p_raw = torch.sigmoid(lb_mean).tolist()
             else:
                 p_raw, p, gens = self._scores(lb_mean, lg_mean, calib)
+            calib, used = with_mode(calib, mode)
             for n, i in enumerate(ok):
                 out[i] = self._verdict(p_raw[n], p[n], gens[n], *metas[i].result(), calib)
                 self._custom(out[i], feats[n * k])  # the center crop's features
+                self._mode(out[i], used, calib)
                 out[i]["model"]["scan"] = scan
                 if scan:
                     out[i]["scan"] = {"views": SCAN_VIEWS, "tile_names": list(TILE_NAMES), "tiles": tiles[n]}

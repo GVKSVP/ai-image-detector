@@ -174,6 +174,45 @@ def choose_band(p, y):
     return [round(THRESHOLD - w, 4), round(THRESHOLD + w, 4)], {"coverage": cov, "accuracy_inside": acc}
 
 
+# Alert levels: the same calibrated score, other cut-offs, each set by the share of val's real photos it
+# may flag. balanced = the threshold and band above. cautious says "AI-generated" only where at most
+# 0.25% of real photos score (between the band's low end and that: Uncertain). sensitive says it where
+# 5% of real photos score, and "Uncertain" down to where 10% do. Neither is ever less cautious, or less
+# sensitive, than balanced.
+MODES = ("cautious", "balanced", "sensitive")
+CAUTIOUS_REALS_FLAGGED = 0.0025
+SENSITIVE_REALS_FLAGGED, SENSITIVE_REALS_UNCERTAIN = 0.05, 0.10
+
+
+def _mode_stats(p, y, lo, hi, thr):
+    unc = (p >= lo) & (p <= hi)
+    ai = ~unc & (p >= thr)
+    share = lambda m: round(float(m.mean()), 4) if m.size else float("nan")
+    return {"real_flagged_ai": share(ai[y == 0]), "ai_caught": share(ai[y == 1]),
+            "uncertain": share(unc), "ai_called_real": share((~unc & ~ai)[y == 1])}
+
+
+def fit_modes(p, y, band, threshold=THRESHOLD) -> dict:
+    """{mode: {"threshold", "uncertain_band", "val": stats}} from calibrated val scores p and labels y."""
+    real = p[y == 0]
+    cut = lambda rate: float(np.quantile(real, 1 - rate))  # the score that `rate` of real photos reach
+    lo, hi = band
+    t_c = round(max(cut(CAUTIOUS_REALS_FLAGGED), hi, threshold), 4)
+    t_s = round(min(cut(SENSITIVE_REALS_FLAGGED), hi if hi > lo else threshold), 4)
+    lo_s = round(min(cut(SENSITIVE_REALS_UNCERTAIN), lo, t_s), 4)
+    modes = {"cautious": (lo, t_c, t_c), "balanced": (lo, hi, threshold), "sensitive": (lo_s, t_s, t_s)}
+    return {m: {"threshold": t, "uncertain_band": [a, b], "val": _mode_stats(p, y, a, b, t)}
+            for m, (a, b, t) in modes.items()}
+
+
+def print_modes(modes, p=None, y=None, label=""):
+    for m, v in modes.items():
+        s = v["val"] if p is None else _mode_stats(p, y, *v["uncertain_band"], v["threshold"])
+        print(f"{label}{m:10s} AI from {v['threshold']:.3f}, Uncertain {v['uncertain_band']} | real photos flagged AI "
+              f"{s['real_flagged_ai']:.2%} | AI caught {s['ai_caught']:.1%} | AI called real {s['ai_called_real']:.1%}"
+              f" | uncertain {s['uncertain']:.1%}")
+
+
 def choose_unknown(logits, y_bin, gen, tg):
     m = (y_bin == 1) & (gen != IGNORE) & (gen > 0)
     pred, top = ai_attribution(logits[m], tg)
@@ -269,6 +308,9 @@ def main():
     print(f"uncertain_band {band}: covers {band_stats['coverage']:.1%} of val, accuracy inside "
           f"{band_stats['accuracy_inside']}")
     print(f"unknown_generator_below u = {u:.3f}: {u_stats}")
+    modes = fit_modes(p, y, band)
+    print("alert levels (val):")
+    print_modes(modes, label="  ")
     gen_before = _gen_nll(gl, gt, gm, 1.0), _gen_nll(gl, gt, gm, tg)
     print(f"generator NLL (known-gen AI images): {gen_before[0]:.3f} -> {gen_before[1]:.3f}")
     print("\nPer-source results (before -> after):")
@@ -288,7 +330,7 @@ def main():
     cond_auc = {c: binary_metrics(p[d["condition"] == c], y[d["condition"] == c]) for c in sorted(set(d["condition"]))}
     result = {"version": 1, "checkpoint_epoch": ck.get("epoch"), "checkpoint_val_auc": ck["val"]["auc"],
               "binary_temperature": tb, "generator_temperature": tg, "threshold": THRESHOLD,
-              "uncertain_band": band, "unknown_generator_below": u,
+              "uncertain_band": band, "unknown_generator_below": u, "modes": modes,
               "fitted_on": {"n": int(len(y)), "per_source": {s: int((d["source"] == s).sum()) for s in sorted(set(d["source"]))},
                             "n_generator_known": int(gm.sum()), "corrupted_share": float((d["condition"] != "clean").mean())},
               "metrics": {"binary": metrics, "band": band_stats, "unknown": u_stats,
@@ -300,9 +342,16 @@ def main():
         if base["checkpoint_epoch"] != result["checkpoint_epoch"]:
             raise SystemExit(f"{out_path} is for another checkpoint: run the calibration without --scan first")
         keep = ("binary_temperature", "generator_temperature", "threshold", "uncertain_band",
-                "unknown_generator_below", "fitted_on", "metrics", "created")
+                "unknown_generator_below", "modes", "fitted_on", "metrics", "created")
         base["scan"] = {"views": 11, **{k: result[k] for k in keep}}
         result = base
+    elif out_path.exists():  # a refit of the same checkpoint keeps the sections fitted on top of it
+        try:
+            old = json.loads(out_path.read_text())
+            if (old.get("checkpoint_epoch"), old.get("checkpoint_val_auc")) == (result["checkpoint_epoch"], result["checkpoint_val_auc"]):
+                result.update({k: old[k] for k in ("scan", "expert") if k in old})
+        except (ValueError, OSError):
+            pass
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(result, indent=2))
     print("wrote", out_path, "(scan section)" if args.scan else "")
@@ -349,6 +398,12 @@ def evaluate_only(d, json_path, scan=False):
         g = t.groupby("folder").agg(n=("ai", "size"), flagged=("p", lambda v: (v >= THRESHOLD).mean()),
                                     unknown=("unknown", "mean"), top=("top", "mean"))
         print(g.to_string(float_format=lambda v: f"{v:.2f}"))
+    if c.get("modes"):
+        print("\nAlert levels (cut-offs fitted on val):")
+        for s in ["overall"] + sorted(set(d["source"])):
+            ms = np.ones(len(y), bool) if s == "overall" else d["source"] == s
+            print(f"  {s}")
+            print_modes(c["modes"], p[ms], y[ms], label="    ")
 
 
 if __name__ == "__main__":

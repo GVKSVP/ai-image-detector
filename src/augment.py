@@ -4,7 +4,7 @@ import io
 import random
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter
 
 
 def jpeg(img: Image.Image, quality: int) -> Image.Image:
@@ -97,11 +97,16 @@ def sharpen(img: Image.Image, radius: float, percent: int = 100) -> Image.Image:
 
 class RandomCorruption:
     """With probability p, degrade the image the way sharing and re-saving do: some of rescale /
-    blur / noise / sharpen in random order, then usually a lossy re-save (JPEG, sometimes WebP).
-    Same pickled state as the older version (only p)."""
+    blur / noise / sharpen / screenshot in random order, then usually a lossy re-save (JPEG, sometimes
+    WebP; a screenshot is often kept lossless). Same pickled state as the older version (only p).
+    The screenshot step (since stage 3): stage 2 missed many more AI images after a screenshot
+    (Reddit 72% -> 45% caught for a 600 px screenshot sent as JPEG), because it never saw an image
+    resampled to a display size inside app UI. Its settings are random here; the test conditions
+    (SHARING_CONDITIONS) use fixed ones."""
 
-    DEGRADE = (("rescale", 0.6), ("blur", 0.4), ("noise", 0.2), ("sharpen", 0.15))  # (op, chance)
+    DEGRADE = (("rescale", 0.6), ("blur", 0.4), ("noise", 0.2), ("sharpen", 0.15), ("screenshot", 0.12))  # (op, chance)
     COMPRESS = 0.85  # chance of a final lossy re-save: JPEG q30-95 (75%) or WebP q40-95 (25%)
+    COMPRESS_SCREENSHOT = 0.5  # ... after a screenshot (often shared as the PNG itself)
 
     def __init__(self, p=0.7):
         self.p = p
@@ -118,17 +123,79 @@ class RandomCorruption:
                 img = blur(img, random.uniform(0.1, 1.5))
             elif op == "noise":
                 img = noise(img, random.uniform(1.0, 5.0))
+            elif op == "screenshot":
+                img = screenshot(img, random.randint(360, 1400), frame=random.random() < 0.6,
+                                 dark=random.random() < 0.3)
             else:
                 img = sharpen(img, random.uniform(0.5, 2.0), random.randint(50, 150))
-        if not ops or random.random() < self.COMPRESS:
+        compress = self.COMPRESS_SCREENSHOT if "screenshot" in ops else self.COMPRESS
+        if not ops or random.random() < compress:
             img = jpeg(img, random.randint(30, 95)) if random.random() < 0.75 else webp(img, random.randint(40, 95))
         return img
+
+
+def screenshot(img: Image.Image, width: int, frame: bool = True, dark: bool = False) -> Image.Image:
+    """A screenshot of the image shown in an app: resampled to `width` px wide (bilinear, as browsers and
+    phones do; at most 1.7x as tall), framed by plain UI (a status bar, margins, two caption lines below;
+    light or dark theme) and saved lossless, so the model sees resampling + UI, not a new compression.
+    frame=False: the resampled image only (a cropped screenshot)."""
+    w, h = img.size
+    scale = min(width / w, 1.7 * width / h)
+    sw, sh = max(8, round(w * scale)), max(8, round(h * scale))
+    shown = img.resize((sw, sh), Image.BILINEAR)
+    if not frame:
+        return shown
+    bg, bar, text = ((24, 24, 24), (0, 0, 0), (150, 150, 150)) if dark else ((245, 245, 245), (18, 18, 18), (110, 110, 110))
+    m, top, bottom = max(4, round(0.04 * sw)), max(8, round(0.07 * sh)), max(10, round(0.12 * sh))
+    canvas = Image.new("RGB", (sw + 2 * m, sh + top + bottom), bg)
+    canvas.paste(shown, (m, top))
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle([0, 0, canvas.width, top // 2], fill=bar)  # status bar
+    line = max(2, bottom // 7)
+    for k, frac in enumerate((0.75, 0.45)):  # caption text as gray bars
+        y0 = top + sh + (k + 1) * bottom // 3 - line // 2
+        draw.rectangle([m, y0, m + round(sw * frac), y0 + line], fill=text)
+    return canvas
+
+
+def _perspective_coeffs(src, dst):
+    """PIL PERSPECTIVE coefficients mapping output points `dst` to input points `src`."""
+    A, b = [], []
+    for (x, y), (u, v) in zip(dst, src):
+        A += [[x, y, 1, 0, 0, 0, -u * x, -u * y], [0, 0, 0, x, y, 1, -v * x, -v * y]]
+        b += [u, v]
+    return np.linalg.solve(np.array(A, float), np.array(b, float)).tolist()
+
+
+def rephoto(img: Image.Image, width: int) -> Image.Image:
+    """A phone photo of the image on a screen: shown at `width` px, captured slightly skewed at 1.25x
+    the pixels, with the screen's pixel grid (moire), a cooler and flatter tone, mild vignetting, sensor
+    noise, a little blur and the phone's JPEG. Repeatable (fixed seed)."""
+    w, h = img.size
+    scale = min(width / w, 1.7 * width / h)
+    sw, sh = max(8, round(w * scale)), max(8, round(h * scale))
+    shown = img.resize((sw, sh), Image.BILINEAR)
+    W, H = round(sw * 1.25), round(sh * 1.25)
+    dx, dy = 0.035 * sw, 0.03 * sh  # keystone: the phone is not held quite square to the screen
+    src = [(dx, dy), (sw - dx * 0.4, 0), (sw, sh - dy * 0.5), (0, sh)]
+    a = np.asarray(shown.transform((W, H), Image.PERSPECTIVE, _perspective_coeffs(src, [(0, 0), (W, 0), (W, H), (0, H)]),
+                                   Image.BICUBIC), dtype=np.float32)
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    period = 1.25 * 3.0 * 1.04  # the screen's RGB stripes (3 px) seen at the capture scale, slightly off-grid
+    grid = 1 - 0.07 * (np.sin(np.pi * xx / period) ** 2) - 0.04 * (np.sin(np.pi * yy / period) ** 2)
+    r2 = ((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2
+    a = a * grid[..., None] * (1 - 0.12 * r2)[..., None]  # vignetting
+    a = 255 * (np.clip(a, 0, 255) / 255) ** 1.1 * 0.92 + 12  # flatter tone
+    a = a * np.array([0.97, 0.99, 1.04], np.float32)  # cooler white balance
+    a = a + np.random.default_rng(0).normal(0.0, 3.0, a.shape)
+    out = Image.fromarray(np.clip(a, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(0.6))
+    return jpeg(out, 88)
 
 
 class Condition:
     """Picklable fixed corruption (DataLoader workers on Windows can't pickle lambdas)."""
 
-    OPS = {"jpeg": jpeg, "webp": webp, "rescale": rescale, "blur": blur}
+    OPS = {"jpeg": jpeg, "webp": webp, "rescale": rescale, "blur": blur, "screenshot": screenshot, "rephoto": rephoto}
 
     def __init__(self, *steps):
         self.steps = steps  # e.g. ("rescale", 0.5), ("jpeg", 70)
@@ -151,3 +218,13 @@ TEST_CONDITIONS = {
     "blur_1.0": Condition(("blur", 1.0)),
     "jpeg_70+resize_0.5": Condition(("rescale", 0.5), ("jpeg", 70)),
 }
+
+# How images are passed on besides re-saving: a phone screenshot (1080 px wide), a desktop screenshot of
+# the image at 600 px sent through a chat app (JPEG 80), and a phone photo of the image on a screen.
+# Kept apart from TEST_CONDITIONS because the calibration draws its val corruptions from that list.
+SHARING_CONDITIONS = {
+    "screenshot": Condition(("screenshot", 1080)),
+    "screenshot_600+jpeg_80": Condition(("screenshot", 600), ("jpeg", 80)),
+    "rephoto": Condition(("rephoto", 1000)),
+}
+ALL_CONDITIONS = {**TEST_CONDITIONS, **SHARING_CONDITIONS}

@@ -5,7 +5,8 @@ import unittest
 
 from PIL import Image
 
-from src.augment import MatchJpeg, RandomCorruption, TEST_CONDITIONS, jpeg, jpeg_quality
+from src.augment import (ALL_CONDITIONS, SHARING_CONDITIONS, MatchJpeg, RandomCorruption, TEST_CONDITIONS, jpeg,
+                         jpeg_quality, screenshot)
 
 
 def photo(size=(96, 64)):
@@ -32,6 +33,32 @@ class TestConditions(unittest.TestCase):
     def test_conditions_picklable(self):
         for cond in TEST_CONDITIONS.values():
             self.assertEqual(pickle.loads(pickle.dumps(cond)).steps, cond.steps)
+
+
+class TestSharingConditions(unittest.TestCase):
+    def test_kept_apart_from_the_calibration_list(self):
+        # the calibration draws val corruptions from TEST_CONDITIONS by hash: adding to it would change them
+        self.assertFalse(set(SHARING_CONDITIONS) & set(TEST_CONDITIONS))
+        self.assertEqual(list(ALL_CONDITIONS), list(TEST_CONDITIONS) + list(SHARING_CONDITIONS))
+
+    def test_every_size_and_repeatable(self):
+        for size in ((32, 32), (300, 1000), (2048, 1536)):
+            img = photo(size)
+            for name, cond in SHARING_CONDITIONS.items():
+                a, b = cond(img), cond(img)
+                self.assertEqual(a.mode, "RGB", name)
+                self.assertGreaterEqual(min(a.size), 8, name)
+                self.assertEqual(a.tobytes(), b.tobytes(), name)  # fixed seed: same image, same result
+                self.assertEqual(pickle.loads(pickle.dumps(cond)).steps, cond.steps)
+
+    def test_screenshot_frames_the_resampled_image(self):
+        img = photo((400, 300))
+        out = screenshot(img, 1080)
+        self.assertGreater(out.width, 1080)                     # 1080 px of image plus side margins
+        self.assertEqual(out.getpixel((out.width // 2, 2)), (18, 18, 18))  # status bar
+        self.assertEqual(out.getpixel((1, out.height // 2)), (245, 245, 245))  # margin
+        tall = screenshot(photo((300, 3000)), 1080)            # very tall images are fitted to 1.7x the width
+        self.assertLess(tall.height, 1.7 * 1080 * 1.3)
 
 
 class TestJpegQuality(unittest.TestCase):
@@ -77,6 +104,18 @@ class TestRandomCorruption(unittest.TestCase):
             out = rc(img)
             self.assertIsInstance(out, Image.Image)
             self.assertEqual(out.mode, "RGB")
+
+    def test_screenshot_step(self):
+        rc = RandomCorruption(p=1.0)
+        rc.DEGRADE = (("screenshot", 1.0),)  # instance attribute: only this step, every time
+        sizes = set()
+        for size in ((32, 32), (640, 480)):
+            for _ in range(8):
+                out = rc(photo(size))
+                self.assertEqual(out.mode, "RGB")
+                sizes.add(out.size)
+        self.assertGreater(len(sizes), 4)  # random display widths (and frames)
+        self.assertNotIn("DEGRADE", pickle.loads(pickle.dumps(RandomCorruption(0.3))).__dict__)
 
     def test_p_zero_is_identity(self):
         img = photo()

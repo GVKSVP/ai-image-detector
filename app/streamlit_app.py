@@ -146,14 +146,22 @@ st.set_page_config(page_title="AI Image Detector", layout="wide")
 st.title("AI vs Real Image Detector")
 st.caption("Detects AI-generated images, guesses the generator, and explains why.")
 
+MODES = {"cautious": "Cautious: few false alarms", "balanced": "Balanced",
+         "sensitive": "Sensitive: catches more AI images"}
+mode = st.radio("Alert level", list(MODES), index=1, format_func=MODES.get, horizontal=True,
+                help="Cautious says AI-generated only when very sure (for accusing someone, publishing). "
+                     "Sensitive flags more AI images but also more real photos (for screening). "
+                     "The cut-offs are fitted on validation images.")
 up = st.file_uploader("Upload an image", type=["jpg", "jpeg", "png", "webp"])
 if up:
     raw = up.getvalue()
     c1, c2 = st.columns([1, 1])
     with c2:  # the verdict first: one quick model pass
         with st.spinner("Analyzing..."):
-            res = ask(raw, up.name, explain="false")
+            res = ask(raw, up.name, explain="false", mode=mode)
         show_verdict(res)
+        if res.get("mode", mode) != mode:
+            st.caption("This model's calibration has no alert levels yet, so the balanced level was used.")
     with c1:
         preview = Image.open(io.BytesIO(raw))
         preview.draft("RGB", (1600, 1600))  # huge JPEG photos: decode at reduced size (much faster)
@@ -164,7 +172,7 @@ if up:
 
     st.subheader("Why? Explainability")
     with st.spinner("Computing the AI map, Grad-CAM, spectrum and survival test..."):
-        ex = ask(raw, up.name, explain="true", image_format="jpeg")
+        ex = ask(raw, up.name, explain="true", image_format="jpeg", mode=mode)
     show_explanations(ex)
     show_metadata(res.get("metadata") or {})
     feedback_box(raw, up.name, res)

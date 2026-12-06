@@ -81,8 +81,11 @@ def _read(file: UploadFile) -> bytes:
     return raw
 
 
-def _key(raw: bytes, explain: bool, image_format: str, scan: bool):
-    return hashlib.sha256(raw).hexdigest(), explain, image_format if explain else None, scan
+Mode = Literal["cautious", "balanced", "sensitive"]
+
+
+def _key(raw: bytes, explain: bool, image_format: str, scan: bool, mode: str):
+    return hashlib.sha256(raw).hexdigest(), explain, image_format if explain else None, scan, mode
 
 
 @app.get("/health")
@@ -94,23 +97,26 @@ def health():
 # The predictor runs the work on its own long-lived inference thread, one request at a time.
 @app.post("/analyze")
 def analyze(file: UploadFile = File(...), explain: bool = True, image_format: Literal["png", "jpeg"] = "png",
-            scan: bool | None = None):
+            scan: bool | None = None, mode: Mode = "balanced"):
     """explain=false: verdict, probabilities, generator, reasons and metadata only (the fast path).
     explain=true adds the Grad-CAM and spectrum images (base64, keys gradcam_<image_format> and
     spectrum_<image_format>) and the survival test. png is the default so existing clients keep working;
     jpeg is much faster to encode and 4-5x smaller.
     scan=true: whole-image scan (11 views, more accurate; needs the model's scan calibration); adds "scan"
     (3x3 tile scores) and, with explain, the AI map (ai_map_<image_format>). scan=false: the center crop
-    only. Not given: the server's default (env SCAN; auto = on with a GPU, off on a CPU)."""
+    only. Not given: the server's default (env SCAN; auto = on with a GPU, off on a CPU).
+    mode: alert level. cautious = few false alarms (AI-generated only when very sure), balanced, sensitive =
+    catches more AI images at the cost of more false alarms. The cut-offs are fitted on validation data;
+    "mode" in the result is the level used (balanced if the calibration has no alert levels)."""
     t0 = time.perf_counter()
     raw = _read(file)
     scan = predictor.use_scan(scan)
-    key = _key(raw, explain, image_format, scan)
+    key = _key(raw, explain, image_format, scan, mode)
     hit = cache.get(key)
     if hit is not None:
         return {**hit, "cached": True, "timings_ms": {"total": round((time.perf_counter() - t0) * 1000, 1)}}
     try:
-        result = predictor.predict(raw, explain=explain, image_format=image_format, scan=scan)
+        result = predictor.predict(raw, explain=explain, image_format=image_format, scan=scan, mode=mode)
     except Exception as e:
         raise HTTPException(400, describe_error(e))
     result["cached"] = False
@@ -161,7 +167,7 @@ def feedback(file: UploadFile = File(...), label: Literal["real", "ai"] = Form(.
 
 
 @app.post("/analyze/batch")
-def analyze_batch(files: list[UploadFile] = File(...), scan: bool | None = None):
+def analyze_batch(files: list[UploadFile] = File(...), scan: bool | None = None, mode: Mode = "balanced"):
     """Verdicts for up to 16 images with one batched model pass (no explanation images). Each result
     has the keys of /analyze?explain=false plus "filename"; an unreadable file gets {"filename", "error"}."""
     t0 = time.perf_counter()
@@ -174,14 +180,14 @@ def analyze_batch(files: list[UploadFile] = File(...), scan: bool | None = None)
         if len(raw) > MAX_BYTES:
             results[i] = {"error": "Image larger than 25 MB"}
             continue
-        key = _key(raw, False, None, scan)
+        key = _key(raw, False, None, scan, mode)
         hit = cache.get(key)
         if hit is not None:
             results[i] = {**hit, "cached": True}
         else:
             todo.append((i, raw, key))
     if todo:
-        for (i, _, key), res in zip(todo, predictor.predict_batch([raw for _, raw, _ in todo], scan=scan)):
+        for (i, _, key), res in zip(todo, predictor.predict_batch([raw for _, raw, _ in todo], scan=scan, mode=mode)):
             if "error" not in res:
                 res["cached"] = False
                 cache.put(key, res)

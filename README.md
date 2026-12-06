@@ -6,7 +6,7 @@ Give it an image and it tells you:
 - **Which generator** probably made it (8 classes, table below).
 - **Where:** a **whole-image scan** looks at the center, its mirror image and a 3 × 3 grid of tiles, and the **AI map** colors each part of the picture from green (real) to red (AI), so an edited or pasted-in region stands out.
 - **Why**, in several ways: a **Grad-CAM** heatmap of the regions that drove the AI score, the image's **frequency (FFT) spectrum** (AI images often show grid or star patterns there), a **metadata check** (camera EXIF, XMP / IPTC digital source type, generation parameters in PNG text, C2PA Content Credentials), and a **survival test** (is the verdict the same after JPEG 50, resizing and blur?).
-- **How sure:** confidence is calibrated, scores in the unreliable middle range give **"Uncertain"**, and an AI image that matches no known generator family is called **"unknown"** generator instead of a forced guess. A strong AI declaration in the file's own metadata (C2PA / IPTC) overrides the pixels; camera EXIF never does.
+- **How sure:** confidence is calibrated, scores in the unreliable middle range give **"Uncertain"**, and an AI image that matches no known generator family is called **"unknown"** generator instead of a forced guess. A strong AI declaration in the file's own metadata (C2PA / IPTC) overrides the pixels; camera EXIF never does. Three **alert levels** (cautious / balanced / sensitive) trade false alarms against missed AI images, with the rates measured for each.
 - **Learns from you:** teach it a **new generator from ~20 example images** without retraining (fingerprints), and send **corrections** ("this verdict is wrong") that the next training run learns from.
 
 It is trained to keep working on images that were **JPEG- or WebP-compressed, resized, blurred, sharpened or noisy**, as happens on social media.
@@ -135,8 +135,21 @@ The evaluation uses every `test` row of the config's manifest: CIFAKE and ArtiFa
 | File | Contents |
 |---|---|
 | `robustness.csv` | accuracy, AUC, generator accuracy and balanced generator accuracy for each test source × condition: clean, JPEG q90 / q70 / q50, WebP q75, downscale ×0.5 / ×0.25 and back, blur radius 1.0, downscale ×0.5 + JPEG q70 |
+| | and the sharing conditions: `screenshot` (phone screenshot, image 1080 px wide in a plain app frame, lossless), `screenshot_600+jpeg_80` (desktop screenshot at 600 px sent through a chat app), `rephoto` (phone photo of the image on a screen: slight skew, screen grid, tone, noise, JPEG) |
 | `per_generator.csv` | clean images: share flagged as AI for each source folder, i.e. each generator or real-photo source (want ~1 for AI, ~0 for real) |
 | `generator_confusion.csv` | generator confusion matrix (rows = true class) on clean test images whose generator is known |
+
+Options: `--per-source N` (default 5000), `--workers N` (DataLoader workers, default 4), `--only a,b` (only these conditions, merged into the folder's existing `robustness.csv`).
+
+**Screenshots were a blind spot of the stage-2 model** (`reports/sharing_v2/`, center crop, 1,000 images per source; share of AI images caught at 0.5):
+
+| Test source | Clean | Phone screenshot | 600 px screenshot + JPEG 80 | Photo of the screen (acc / AUC) |
+|---|---|---|---|---|
+| OpenFake Reddit | 72% | 64% | 45% | 0.759 / 0.924 (clean 0.757 / 0.953) |
+| OpenFake test | 80% | 74% | 73% | 0.853 / 0.948 (clean 0.867 / 0.962) |
+| CIFAKE | 96% | 62% | 49% | 0.936 / 0.980 (clean 0.964 / 0.994) |
+
+Real photos were not flagged more often (Reddit: 5.3% clean, 2.7% and 0.9% after the screenshots); the model misses AI images, because it had never seen an image resampled to a display size inside app UI. Stage 3 trains with a randomized screenshot step (below); the test conditions keep fixed settings.
 
 ### Calibrate the confidence
 
@@ -154,6 +167,15 @@ python -m src.calibrate configs/config.yaml checkpoints/v2/best.pt --refit      
 - **"Unknown generator"** cutoff: if the best AI family (renormalized over the 7 AI classes) is below a cutoff that keeps 95% of correct attributions, the generator is reported as unknown instead of a wrong family name.
 - The JSON stores the checkpoint's epoch and val AUC. The app uses it only for that exact checkpoint.
 - `--scan` does the same for the whole-image scan (below) and stores it in the same JSON under `"scan"`. Averaging 11 views makes the scores less extreme, so the scan needs its own temperatures and band. Run the plain fit first.
+- **Alert levels** (`"modes"`): the same calibrated score with other cut-offs, each set by the share of val's real photos it may flag as AI. Pick one per request with `mode=`.
+
+  | Level | Says "AI-generated" from | "Uncertain" between | Real photos flagged AI (val / test) | AI images caught (val / test) |
+  |---|---|---|---|---|
+  | `cautious` (few false alarms) | 0.85 | 0.32 – 0.85 | 0.26% / 0.36% | 79% / 56% |
+  | `balanced` (default) | 0.68 | 0.32 – 0.68 | 1.1% / 1.2% | 87% / 66% |
+  | `sensitive` (catches more) | 0.33 | 0.18 – 0.33 | 5.0% / 3.9% | 93% / 78% |
+
+  Whole-image scan, stage-2 model. Test = OpenFake test (unseen generators) + Reddit, 5,000 images; the cut-offs were fitted on val only. Cautious suits accusing or publishing; sensitive suits screening, where a human checks what it flags. Cautious is never below balanced's cut-off and sensitive never above it.
 
 ### Whole-image scan and AI map
 
@@ -202,8 +224,8 @@ streamlit run app/streamlit_app.py    # UI:  http://localhost:8501
 - **API:**
   - `GET /health` returns `{"ok": true, "device": ..., "model": {"checkpoint", "epoch", "calibrated", "scan_available", "scan_default", "expert"}}`. A 503 from `/feedback` means the server's feedback folder is not writable.
   - `POST /analyze` takes the image in the multipart field `file` (max 25 MB). It returns `verdict` (`AI-generated`, `Real` or `Uncertain`), `prob_ai` (calibrated), `prob_ai_raw`, `prob_ai_final` (after metadata), `pixel_verdict`, `likely_generator` (null for real images, `unknown` when no known family fits), `generator_probs`, `basis` (`pixels` or `metadata+pixels`), `reasons` (plain-English lines), `metadata`, `image` (format, size, JPEG quality), `model`, `timings_ms` and `cached`; `scan` (`tiles`: P(AI) of the 9 tiles, row by row) when the whole-image scan ran; `custom_generator` when you taught it generators.
-  - Options: `explain=true` (default) adds `gradcam_<fmt>` and `spectrum_<fmt>` (base64) and `stability` (P(AI) after each corruption, the survival test); `explain=false` is the fast path. `image_format=png` (default) or `jpeg` (much faster and smaller). With the scan, `explain=true` also adds the AI map `ai_map_<fmt>`. `scan=true` or `false` (default: the server's `SCAN` setting; `auto` = on with a GPU, off on a CPU).
-  - `POST /analyze/batch` takes up to 16 files in the field `files` and scores them in one model pass (no explanation images); `scan` as above.
+  - Options: `explain=true` (default) adds `gradcam_<fmt>` and `spectrum_<fmt>` (base64) and `stability` (P(AI) after each corruption, the survival test); `explain=false` is the fast path. `image_format=png` (default) or `jpeg` (much faster and smaller). With the scan, `explain=true` also adds the AI map `ai_map_<fmt>`. `scan=true` or `false` (default: the server's `SCAN` setting; `auto` = on with a GPU, off on a CPU). `mode=cautious`, `balanced` (default) or `sensitive`: the alert level (section 4); the result's `mode` is the level used (balanced if the calibration has none).
+  - `POST /analyze/batch` takes up to 16 files in the field `files` and scores them in one model pass (no explanation images); `scan` and `mode` as above.
   - `GET /generators` lists the generators taught by example, `POST /generators/reload` re-reads `data/custom_generators/`, `POST /feedback` saves a correction (sections above).
   - Repeated uploads are answered from a small cache (SHA-256 of the bytes). Errors: 413 for files over 25 MB, 400 if the file is not a readable image.
   ```bash
@@ -243,8 +265,8 @@ streamlit run app/streamlit_app.py    # UI:  http://localhost:8501
 
 - **No file-format shortcut (`MatchJpeg`).** In GenImage every real photo is a JPEG and every AI image is a PNG. In OpenFake most real photos are JPEG and most AI images are PNG or WebP. A model could learn "JPEG traces = real" instead of what AI images look like. So during training, PNG, WebP and BMP images from those sources are JPEG-compressed at a quality drawn from the same source's real photos, estimated from their quantization tables. Training draws a random quality per sample; validation uses a fixed one per file. The switch is `train.match_png_jpeg`.
 - **Robustness augmentation.** With probability 0.7 (`train.robust_aug_prob`), a training image is degraded the way sharing and re-saving do it, in two steps:
-  1. Any of these, in random order: downscaling to 25–90 % and back (chance 0.6), Gaussian blur with radius 0.1–1.5 (0.4), Gaussian noise with σ 1–5 (0.2), unsharp-mask sharpening (0.15).
-  2. Usually (0.85, or always if step 1 chose nothing) a lossy re-save: JPEG at quality 30–95 (75 %) or WebP at quality 40–95 (25 %).
+  1. Any of these, in random order: downscaling to 25–90 % and back (chance 0.6), Gaussian blur with radius 0.1–1.5 (0.4), Gaussian noise with σ 1–5 (0.2), unsharp-mask sharpening (0.15), and since stage 3 a screenshot (0.12: resampled to 360–1400 px wide, inside a light or dark app frame 60 % of the time).
+  2. Usually (0.85; 0.5 after a screenshot; always if step 1 chose nothing) a lossy re-save: JPEG at quality 30–95 (75 %) or WebP at quality 40–95 (25 %).
 
   Then the image gets a random resized crop to 224 px and a horizontal flip. The augmentation code is in `src/augment.py`.
 - **Balanced sampling.** Each source gets a fixed share of the batches (`data.source_weights`): CIFAKE 0.3 because its images are 32×32 px, OpenFake 2.0 for its modern generators, and 1.0 for the rest. Within each source, real and AI images are balanced.
