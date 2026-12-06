@@ -38,11 +38,19 @@ def scan_boxes(w: int, h: int, n: int = SCAN_GRID, area: float = SCAN_AREA) -> l
     return [(x, y, x + c, y + c) for y in ys for x in xs]
 
 
+def scan_views_center(img: Image.Image, size: int) -> list:
+    """The first two scan views: the normal center crop and its mirror image."""
+    center = T.CenterCrop(size)(T.Resize(size)(img))
+    return [center, center.transpose(Image.FLIP_LEFT_RIGHT)]
+
+
+def scan_tile(img: Image.Image, box, size: int) -> Image.Image:
+    return img.crop(box).resize((size, size), Image.BICUBIC)
+
+
 def scan_views(img: Image.Image, size: int) -> list:
     """[center crop, its mirror, 9 grid tiles], each size x size. View 0 is exactly the normal center crop."""
-    center = T.CenterCrop(size)(T.Resize(size)(img))
-    return [center, center.transpose(Image.FLIP_LEFT_RIGHT)] + \
-        [img.crop(b).resize((size, size), Image.BICUBIC) for b in scan_boxes(*img.size)]
+    return scan_views_center(img, size) + [scan_tile(img, b, size) for b in scan_boxes(*img.size)]
 
 
 def build_transforms(image_size, mean, std, train, robust_p=0.7):

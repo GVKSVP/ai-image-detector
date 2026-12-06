@@ -41,7 +41,7 @@ from torchvision import transforms as T
 from src import provenance
 from src.fingerprints import FingerprintBank
 from src.augment import TEST_CONDITIONS, jpeg_quality
-from src.data import build_transforms, open_rgb, scan_boxes, scan_views
+from src.data import build_transforms, open_rgb, scan_boxes, scan_tile, scan_views, scan_views_center
 from src.model import load_detector
 
 log = logging.getLogger(__name__)
@@ -194,17 +194,24 @@ def scan_reason(tiles: list, verdict: str) -> str:
 
 def ai_map(img: Image.Image, tiles: list, max_side: int = 768) -> Image.Image:
     """The image tinted green (real) to red (AI) by the tiles that cover each pixel (overlaps averaged)."""
-    small = img.copy()
-    small.thumbnail((max_side, max_side))
-    k = small.width / img.width
-    acc, cnt = np.zeros((small.height, small.width), np.float32), np.zeros((small.height, small.width), np.float32)
+    k = min(1.0, max_side / max(img.size))
+    w, h = max(1, round(img.width * k)), max(1, round(img.height * k))
+    # display only: a cheap resize (thumbnail's Lanczos took ~30 ms on a 1024 px image)
+    small = img.resize((w, h), Image.BILINEAR, reducing_gap=2.0)
+    # the tile average on a coarse grid (1/8 of the display size), then scaled up: the per-pixel math at
+    # full display size was most of the map's time
+    gw, gh = max(1, w // 8), max(1, h // 8)
+    sx, sy = gw / img.width, gh / img.height
+    acc, cnt = np.zeros((gh, gw), np.float32), np.zeros((gh, gw), np.float32)
     for (l, t, r, b), p in zip(scan_boxes(*img.size), tiles):
-        acc[round(t * k):round(b * k), round(l * k):round(r * k)] += p
-        cnt[round(t * k):round(b * k), round(l * k):round(r * k)] += 1
-    p = np.where(cnt > 0, acc / np.maximum(cnt, 1), np.nan)
-    color = np.stack([np.clip(2 * p, 0, 1), np.clip(2 * (1 - p), 0, 1), np.zeros_like(p)], -1) * 255
-    base = np.asarray(small, np.float32)
-    out = np.where(np.isnan(p)[..., None], base, 0.55 * base + 0.45 * np.nan_to_num(color))
+        acc[round(t * sy):round(b * sy), round(l * sx):round(r * sx)] += p
+        cnt[round(t * sy):round(b * sy), round(l * sx):round(r * sx)] += 1
+    p = acc / np.maximum(cnt, 1)
+    tint = np.stack([np.clip(2 * p, 0, 1), np.clip(2 * (1 - p), 0, 1), np.zeros_like(p)], -1) * 255
+    alpha = 0.45 * (cnt > 0).astype(np.float32)  # pixels no tile covers (very wide panoramas) stay untinted
+    tint = cv2.resize(tint, (w, h), interpolation=cv2.INTER_NEAREST)
+    alpha = cv2.resize(alpha, (w, h), interpolation=cv2.INTER_NEAREST)[..., None]
+    out = (1 - alpha) * np.asarray(small, np.float32) + alpha * tint
     return Image.fromarray(np.uint8(out))
 
 
@@ -327,9 +334,16 @@ class Predictor:
         v = self.view(img)
         return v, self.tf(v)
 
-    def _inputs(self, img, scan):
-        """Input tensors for one image: the center crop, or with scan all 11 views (center crop first)."""
-        return [self.tf(v) for v in scan_views(img, self.size)] if scan else [self._prep(img)[1]]
+    def _inputs(self, img, scan, parallel=False):
+        """Input tensors for one image: the center crop, or with scan all 11 views (center crop first).
+        parallel: crop and resize the 11 views in the thread pool (same pixels; never from inside a pool job)."""
+        if not scan:
+            return [self._prep(img)[1]]
+        if not parallel:
+            return [self.tf(v) for v in scan_views(img, self.size)]
+        center = self.pool.submit(lambda: [self.tf(v) for v in scan_views_center(img, self.size)])
+        tiles = list(self.pool.map(lambda b: self.tf(scan_tile(img, b, self.size)), scan_boxes(*img.size)))
+        return center.result() + tiles
 
     def use_scan(self, scan=None) -> bool:
         """Whether a request scans: as asked (None = the default), and only if the scan is calibrated."""
@@ -463,15 +477,19 @@ class Predictor:
         times["decode"] = _ms(t0)
         t = time.perf_counter()
         if explain:  # the corrupted copies first: the model pass waits for them, the spectrum can finish later
-            variant_jobs = [self.pool.submit(lambda c=c: self._inputs(TEST_CONDITIONS[c](img), scan))
-                            for c in STABILITY_CONDITIONS]
+            bad_jobs = [self.pool.submit(TEST_CONDITIONS[c], img) for c in STABILITY_CONDITIONS]
             spec_job = self.pool.submit(_timed, lambda: encode_image(spectrum(img), image_format))
         use_expert = scan and self.expert is not None
-        if use_expert:  # its crops of the clean image and of each corrupted copy, prepared in parallel
-            imgs_job = [self.pool.submit(self._expert_inputs, img)] +                 ([self.pool.submit(lambda c=c: self._expert_inputs(TEST_CONDITIONS[c](img))) for c in STABILITY_CONDITIONS]
-                 if explain else [])
+        if use_expert:  # the expert's crops, prepared in the pool while the main inputs are made
+            imgs_job = [self.pool.submit(self._expert_inputs, img)]
         view = self.view(img)
-        x = torch.stack(self._inputs(img, scan) + ([t for j in variant_jobs for t in j.result()] if explain else []))
+        xs = self._inputs(img, scan, parallel=True)
+        bad = [j.result() for j in bad_jobs] if explain else []
+        if use_expert:
+            imgs_job += [self.pool.submit(self._expert_inputs, b) for b in bad]
+        for b in bad:  # each corrupted copy's views, also spread over the pool (same pixels as before)
+            xs += self._inputs(b, scan, parallel=True)
+        x = torch.stack(xs)
         times["prepare"] = _ms(t)
         t = time.perf_counter()
         lb, lg, cam, feats = self._forward(x, cam=explain)  # image 0 = the center crop (Grad-CAM, fingerprint)

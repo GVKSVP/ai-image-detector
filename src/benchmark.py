@@ -82,7 +82,7 @@ def main():
     from src import provenance
     from src.augment import TEST_CONDITIONS
     from src.data import open_rgb
-    from src.predictor import STABILITY_CONDITIONS, encode_image, image_facts, overlay, spectrum
+    from src.predictor import STABILITY_CONDITIONS, ai_map, encode_image, image_facts, overlay, spectrum
     P = api.predictor
     sync = torch.cuda.synchronize if P.amp else (lambda: None)  # CUDA runs async: wait before stopping the clock
     gpu = f" ({torch.cuda.get_device_name()})" if P.amp else f", {torch.get_num_threads()} threads"
@@ -98,6 +98,7 @@ def main():
         x1 = x[None]
         x4 = torch.stack([x] + [P._prep(TEST_CONDITIONS[c](img))[1] for c in STABILITY_CONDITIONS])
         cam = P._forward(x1, cam=True)[2]
+        x11 = torch.stack(P._inputs(img, True))  # whole-image scan: 11 views
         hm, sp = overlay(view, cam), spectrum(img)
         last = {}  # the last response per request kind, for the size rows
 
@@ -120,13 +121,21 @@ def main():
             "metadata (provenance)": median_ms(lambda: (provenance.inspect(raw), image_facts(raw)), n),
             "encode 2 images, png": median_ms(lambda: (encode_image(hm, "png"), encode_image(sp, "png")), n),
             "encode 2 images, jpeg": median_ms(lambda: (encode_image(hm, "jpeg"), encode_image(sp, "jpeg")), n),
-            "predict(), verdict only": median_ms(lambda: P.predict(raw), n),
-            "predict(), explain": median_ms(lambda: P.predict(raw, explain=True, image_format="jpeg"), n),
-            "/analyze?explain=false": median_ms(lambda: post("fast", explain="false"), n, api.cache.clear),
-            "/analyze (explain, png)": median_ms(lambda: post("png"), n, api.cache.clear),
-            "/analyze (explain, jpeg)": median_ms(lambda: post("jpeg", image_format="jpeg"), n, api.cache.clear),
-            "/analyze repeat upload": median_ms(lambda: post("png"), n),  # cache hit
+            "predict(), verdict only": median_ms(lambda: P.predict(raw, scan=False), n),
+            "predict(), explain": median_ms(lambda: P.predict(raw, explain=True, image_format="jpeg", scan=False), n),
+            "/analyze?explain=false": median_ms(lambda: post("fast", explain="false", scan="false"), n, api.cache.clear),
+            "/analyze (explain, png)": median_ms(lambda: post("png", scan="false"), n, api.cache.clear),
+            "/analyze (explain, jpeg)": median_ms(lambda: post("jpeg", image_format="jpeg", scan="false"), n, api.cache.clear),
+            "/analyze repeat upload": median_ms(lambda: post("png", scan="false"), n),  # cache hit
         }
+        if P.scan_calib is not None:  # whole-image scan (11 views) and the AI map
+            r.update({
+                "scan: 11 views prepared": median_ms(lambda: P._inputs(img, True), n),
+                "scan: model, 11 views": median_ms(lambda: (P._forward(x11), sync()), n),
+                "scan: AI map": median_ms(lambda: ai_map(img, [0.5] * 9), n),
+                "scan: predict(), verdict": median_ms(lambda: P.predict(raw, scan=True), n),
+                "scan: predict(), explain": median_ms(lambda: P.predict(raw, explain=True, image_format="jpeg", scan=True), n),
+            })
         for kind in ("fast", "png", "jpeg"):
             r[f"response KB ({kind})"] = len(last[kind].content) / 1024
         rows[label] = r
