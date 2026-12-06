@@ -10,6 +10,7 @@ Only pandas, numpy and the standard library are used (no torch).
 """
 import argparse
 import json
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -319,6 +320,49 @@ def sec_data(manifest):
     return t + "\n"
 
 
+# Test folders whose generator appears in training under another name (Rapidata files Ideogram V2 as "ideogram").
+SEEN_ALIASES = {"ideogram-2.0": ("ideogram",)}
+
+
+def seen_in_training(folder: str, train_folders: set) -> bool:
+    """True if a test generator folder is in the training data: same name, or the same name plus a suffix
+    (a date: recraft-v3 -> recraft-v3-24-7-25). Another version or a sibling (flux.2-klein-9b vs -4b) does not count."""
+    f = folder.lower()
+    return any(t == f or (t.startswith(f + "-") and re.fullmatch(r"[\d-]+", t[len(f) + 1:])) for t in train_folders) or \
+        any(a in train_folders for a in SEEN_ALIASES.get(f, ()))
+
+
+def sec_seen(per, bper, manifest, source="openfake_test"):
+    """The held-out test set stays honest: generators that later training data contains are reported apart."""
+    if per is None or not manifest or not Path(manifest).exists():
+        return f"{NA}.\n"
+    df = pd.read_csv(manifest, usecols=["path", "split"])
+    train = {Path(x).parent.name.lower() for x in df.path[df.split == "train"]}
+    ai = per[(per.source == source) & (per.binary == 1)].copy()
+    if ai.empty:
+        return f"{NA} (no `{source}` rows).\n"
+    ai["seen"] = ai.folder.map(lambda f: seen_in_training(f, train))
+    base = None
+    if bper is not None:
+        base = bper[(bper.source == source) & (bper.binary == 1)].set_index("folder").flagged_ai
+    t = (f"`{source}` was built from generators held out of OpenFake's training split. Later training data can contain "
+         "some of them, so they are split here: only **still unseen** measures generalization to new generators.\n\n")
+    rows = []
+    for seen, g in ai.groupby("seen"):
+        w = (g.flagged_ai * g.n).sum() / g.n.sum()
+        b = ""
+        if base is not None and g.folder.isin(base.index).all():
+            b = pct((g.folder.map(base) * g.n).sum() / g.n.sum())
+        rows.append(["now seen in training" if seen else "**still unseen**", len(g), int(g.n.sum()), pct(w), b])
+    t += md_table(["Group", "Generators", "Images", "Detected as AI", "Baseline"], rows, ["---", "--:", "--:", "--:", "--:"])
+    det = [[f"`{r.folder}`", "seen" if r.seen else "unseen", int(r.n), pct(r.flagged_ai),
+            pct(base[r.folder]) if base is not None and r.folder in base.index else ""]
+           for r in ai.sort_values(["seen", "flagged_ai"]).itertuples()]
+    t += "\n\n" + md_table(["Generator", "In training?", "n", "Detected as AI", "Baseline"], det,
+                           ["---", "---", "--:", "--:", "--:"])
+    return t + "\n"
+
+
 def limits(rob, per, cm):
     out = []
     if per is not None:
@@ -406,6 +450,7 @@ def build(args):
              "## Summary", "", sec_summary(rob),
              "## Robustness to corruptions", "", sec_robust(rob),
              "## Per-generator detection", "", sec_pergen(per),
+             "## Seen vs still-unseen test generators", "", sec_seen(per, bper, args.manifest),
              "## Generator confusion", "", sec_conf(cm),
              "## Calibration", "", cal_text,
              "## Comparison with a baseline", "",
