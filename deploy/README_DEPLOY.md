@@ -20,6 +20,9 @@ which is where training saves the model (`checkpoints/best.pt` is the older stag
   `./data/raw/feedback` there, so they survive the container. On Linux the host folder must be writable by the
   container's user (uid 1001): `mkdir -p data/raw/feedback && sudo chown 1001 data/raw/feedback`. If it is not
   writable, `/feedback` answers 503 and everything else works.
+- **C2PA verification:** the images download the C2PA trust list at build time (`python -m src.provenance
+  update-trust`). If the build had no network, signatures are still checked, but no signer counts as trusted;
+  run the command in the container or set `C2PA_TRUST_DIR` to a mounted folder with the two `.pem` files.
 - `MODEL_URL` / `CALIB_URL` fetch only `best.pt` and `best.calib.json`; mount the folder for the other files.
 
 ## Docker (CPU)

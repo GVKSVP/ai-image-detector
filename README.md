@@ -6,7 +6,7 @@ Give it an image and it tells you:
 - **Which generator** probably made it (8 classes, table below).
 - **Where:** a **whole-image scan** looks at the center, its mirror image and a 3 × 3 grid of tiles, and the **AI map** colors each part of the picture from green (real) to red (AI), so an edited or pasted-in region stands out.
 - **Why**, in several ways: a **Grad-CAM** heatmap of the regions that drove the AI score, the image's **frequency (FFT) spectrum** (AI images often show grid or star patterns there), a **metadata check** (camera EXIF, XMP / IPTC digital source type, generation parameters in PNG text, C2PA Content Credentials), and a **survival test** (is the verdict the same after JPEG 50, resizing and blur?).
-- **How sure:** confidence is calibrated, scores in the unreliable middle range give **"Uncertain"**, and an AI image that matches no known generator family is called **"unknown"** generator instead of a forced guess. A strong AI declaration in the file's own metadata (C2PA / IPTC) overrides the pixels; camera EXIF never does. Three **alert levels** (cautious / balanced / sensitive) trade false alarms against missed AI images, with the rates measured for each.
+- **How sure:** confidence is calibrated, scores in the unreliable middle range give **"Uncertain"**, and an AI image that matches no known generator family is called **"unknown"** generator instead of a forced guess. A strong AI declaration in the file's own metadata (C2PA / IPTC) overrides the pixels; camera EXIF never does. **C2PA Content Credentials are verified cryptographically** against the official C2PA trust list, so credentials copied onto another image are caught instead of believed. Three **alert levels** (cautious / balanced / sensitive) trade false alarms against missed AI images, with the rates measured for each.
 - **Learns from you:** teach it a **new generator from ~20 example images** without retraining (fingerprints), and send **corrections** ("this verdict is wrong") that the next training run learns from.
 
 It is trained to keep working on images that were **JPEG- or WebP-compressed, resized, blurred, sharpened or noisy**, as happens on social media.
@@ -200,6 +200,26 @@ Simulated with 20 examples of a generator the model never saw, tested on 200 oth
 
 The UI has "Is this verdict wrong? Tell the model" under each result, and the API has `POST /feedback` (fields `file`, `label` = `real` or `ai`, optional `generator`). The image is saved under `data/raw/feedback/train/<real | class | fake>/` (the same image relabeled replaces its old copy). `src/build_manifest.py` picks the folder up as the source `feedback`, so the next training run learns from it.
 
+### Content Credentials (C2PA) verification
+
+Many generators now sign their images with C2PA Content Credentials (OpenAI, Google, Microsoft, Adobe). When `c2pa-python` is installed, `src/provenance.py` checks the signature with the official library against the C2PA conformance trust list:
+
+```bash
+python -m src.provenance update-trust        # downloads the trust list into data/c2pa_trust/ (env C2PA_TRUST_DIR)
+python -m src.provenance check photo.png     # what the metadata check says about a file
+```
+
+Verification is offline (no certificate-revocation or remote-manifest fetch), so an upload never causes a network request. It takes ~7 ms and only runs on files that carry C2PA. The result is `metadata.c2pa.verification.status`:
+
+| Status | Meaning | Effect on the verdict |
+|---|---|---|
+| `trusted` | signature valid, signer on the C2PA trust list, pixels unchanged since signing | an AI declaration makes it "AI-generated" (`basis` `verified-c2pa+pixels`); a camera-capture declaration can turn "Uncertain" into "Real", but never overrules pixels that say AI (a photo of a screen is also a real capture) |
+| `valid` | signature valid and pixels unchanged, signer not on the list | an AI declaration is strong evidence (as before) |
+| `unverifiable` | e.g. the certificate expired and there is no trusted timestamp | same, with the reason shown |
+| `tampered` | the pixels or the claims changed after signing, or the credentials were copied from another file | its claims are only a hint: the pixels decide |
+
+On a sample of our data (224 signed files from 7 generator folders): 27 `trusted` (Google, and OpenAI's current certificates; 26 declare AI, one is a signed edit whose original step isn't included), 7 `valid` (Microsoft), 187 `unverifiable` (mostly OpenAI's older, expired certificates from before the official list), 3 `tampered`. Copying the credentials of a signed OpenAI image onto a real photo gives `tampered` (the pixel hash doesn't match) and the photo stays "Real"; before verification it would have been called AI-generated with 99%. 0 of 1,000 real photos got an AI signal.
+
 ### Second expert (noise model)
 
 `src/expert.py` trains a second, different kind of model: fixed high-pass (SRM-style) filters plus a ResNet-18 that reads 256 × 256 crops at the image's **native resolution**. The main model sees a 224 px resized view, where the finest generator traces are lost. The two are combined by a logistic regression fitted on val; it is switched on only if it beats the main model alone there.
@@ -223,7 +243,7 @@ streamlit run app/streamlit_app.py    # UI:  http://localhost:8501
 - **UI → API:** the UI sends images to `API_URL` (default `http://127.0.0.1:8000`) and accepts JPG, PNG and WebP. Streamlit listens on all network interfaces by default; add `--server.address 127.0.0.1` to keep it on your machine.
 - **API:**
   - `GET /health` returns `{"ok": true, "device": ..., "model": {"checkpoint", "epoch", "calibrated", "scan_available", "scan_default", "expert"}}`. A 503 from `/feedback` means the server's feedback folder is not writable.
-  - `POST /analyze` takes the image in the multipart field `file` (max 25 MB). It returns `verdict` (`AI-generated`, `Real` or `Uncertain`), `prob_ai` (calibrated), `prob_ai_raw`, `prob_ai_final` (after metadata), `pixel_verdict`, `likely_generator` (null for real images, `unknown` when no known family fits), `generator_probs`, `basis` (`pixels` or `metadata+pixels`), `reasons` (plain-English lines), `metadata`, `image` (format, size, JPEG quality), `model`, `timings_ms` and `cached`; `scan` (`tiles`: P(AI) of the 9 tiles, row by row) when the whole-image scan ran; `custom_generator` when you taught it generators.
+  - `POST /analyze` takes the image in the multipart field `file` (max 25 MB). It returns `verdict` (`AI-generated`, `Real` or `Uncertain`), `prob_ai` (calibrated), `prob_ai_raw`, `prob_ai_final` (after metadata), `pixel_verdict`, `likely_generator` (null for real images, `unknown` when no known family fits), `generator_probs`, `basis` (`pixels`, `metadata+pixels` or `verified-c2pa+pixels`), `reasons` (plain-English lines), `metadata`, `image` (format, size, JPEG quality), `model`, `timings_ms` and `cached`; `scan` (`tiles`: P(AI) of the 9 tiles, row by row) when the whole-image scan ran; `custom_generator` when you taught it generators.
   - Options: `explain=true` (default) adds `gradcam_<fmt>` and `spectrum_<fmt>` (base64) and `stability` (P(AI) after each corruption, the survival test); `explain=false` is the fast path. `image_format=png` (default) or `jpeg` (much faster and smaller). With the scan, `explain=true` also adds the AI map `ai_map_<fmt>`. `scan=true` or `false` (default: the server's `SCAN` setting; `auto` = on with a GPU, off on a CPU). `mode=cautious`, `balanced` (default) or `sensitive`: the alert level (section 4); the result's `mode` is the level used (balanced if the calibration has none).
   - `POST /analyze/batch` takes up to 16 files in the field `files` and scores them in one model pass (no explanation images); `scan` and `mode` as above.
   - `GET /generators` lists the generators taught by example, `POST /generators/reload` re-reads `data/custom_generators/`, `POST /feedback` saves a correction (sections above).
@@ -308,7 +328,7 @@ src/pipeline.py         unattended stages (python -m src.pipeline stage2|stage3)
 src/calibrate.py        confidence calibration: temperatures, "Uncertain" band, "unknown generator" cutoff
 src/predictor.py        inference, Grad-CAM, FFT spectrum, survival test, calibrated verdict + provenance
 src/benchmark.py        latency of each step
-src/provenance.py       file metadata: EXIF, XMP / IPTC source type, PNG generation parameters, C2PA claims
+src/provenance.py       file metadata: EXIF, XMP / IPTC source type, PNG generation parameters, C2PA verification
 src/fingerprints.py     teach a new generator from example images (fingerprint bank)
 src/expert.py           second expert: native-resolution noise model and its combination with the main model
 api/main.py             FastAPI backend

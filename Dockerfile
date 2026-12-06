@@ -24,6 +24,8 @@ COPY configs ./configs
 COPY deploy/start.sh ./deploy/start.sh
 RUN sed -i 's/\r$//' deploy/start.sh && chmod +x deploy/start.sh \
  && mkdir -p /app/checkpoints /app/data/raw/feedback/train /app/data/custom_generators \
+ && (python -m src.provenance update-trust \
+     || echo "WARNING: C2PA trust list not downloaded: signatures are still checked, but no signer counts as trusted") \
  && chown -R app:app /app/checkpoints /app/data
 
 USER app

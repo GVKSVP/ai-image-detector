@@ -110,7 +110,7 @@ class TestInspect(unittest.TestCase):
         self.assertEqual(r["c2pa"]["claim_generator"], "ChatGPT")
         self.assertTrue(r["c2pa"]["declares_ai"])
         self.assertEqual(r["generator_hint"], "openai")
-        self.assertFalse(r["c2pa"]["verified"])  # the signature is never checked, so never claimed
+        self.assertFalse(r["c2pa"]["verified"])  # not a real signed manifest, so never verified
 
     def test_c2pa_jpeg_app11(self):
         blob = c2pa_blob("ChatGPT", "trainedAlgorithmicMedia")
@@ -183,6 +183,69 @@ class TestFuse(unittest.TestCase):
     def test_verdict_from_threshold(self):
         self.assertEqual(fuse(0.4, self.GP, {})["verdict"], "Real")
         self.assertEqual(fuse(0.6, self.GP, None)["verdict"], "AI-generated")
+
+
+def fake_verification(status, source_type, signer="Google LLC"):
+    return lambda raw: {"status": status, "signer": signer, "signed_by": "Test signer", "time": None,
+                        "claim_generator": "Test Generator", "source_type": source_type, "codes": [],
+                        "trust_list": True}
+
+
+class TestC2paVerification(unittest.TestCase):
+    """How each verification outcome changes the evidence (the c2pa library itself is stubbed, so
+    these run without it and without real signed files)."""
+
+    def run_with(self, status, source_type, blob_source="trainedAlgorithmicMedia"):
+        from unittest import mock
+        with mock.patch("src.provenance.verify_c2pa", fake_verification(status, source_type)):
+            return inspect(png(extra=(b"caBX", c2pa_blob("Test Generator", blob_source))))
+
+    def test_trusted_ai_is_verified(self):
+        r = self.run_with("trusted", "trainedAlgorithmicMedia")
+        self.assertTrue(r["c2pa"]["verified"])
+        self.assertEqual((r["points_to"], r["strength"]), ("ai", "verified"))
+        f = fuse(0.1, TestFuse.GP, r, pixel_verdict="Real")
+        self.assertEqual((f["verdict"], f["basis"]), ("AI-generated", "verified-c2pa+pixels"))
+        self.assertGreaterEqual(f["prob_ai_final"], 0.999)
+        self.assertTrue(any("verified" in x for x in f["reasons"]))
+
+    def test_valid_but_untrusted_signer_stays_strong(self):
+        r = self.run_with("valid", "trainedAlgorithmicMedia")
+        self.assertFalse(r["c2pa"]["verified"])
+        self.assertEqual((r["points_to"], r["strength"]), ("ai", "strong"))
+
+    def test_tampered_ai_claim_is_only_a_hint(self):
+        # credentials copied onto another image must not convict it
+        r = self.run_with("tampered", None)
+        self.assertEqual((r["points_to"], r["strength"]), ("ai", "weak"))
+        f = fuse(0.1, TestFuse.GP, r, pixel_verdict="Real")
+        self.assertEqual((f["verdict"], f["basis"]), ("Real", "pixels"))
+        self.assertTrue(any("FAILED" in x for x in r["evidence"]))
+
+    def test_library_reading_wins_over_the_text_scan(self):
+        # the text scan sees "trainedAlgorithmicMedia" somewhere in the blob, but the verified active
+        # manifest (and its history) says camera capture
+        r = self.run_with("trusted", "digitalCapture")
+        self.assertIs(r["c2pa"]["declares_ai"], False)
+        self.assertEqual((r["points_to"], r["strength"]), ("real", "verified"))
+
+    def test_verified_capture_settles_uncertain_but_never_overrules_ai_pixels(self):
+        r = self.run_with("trusted", "digitalCapture", blob_source="digitalCapture")
+        f = fuse(0.5, TestFuse.GP, r, pixel_verdict="Uncertain")
+        self.assertEqual((f["verdict"], f["basis"]), ("Real", "verified-c2pa+pixels"))
+        f = fuse(0.95, TestFuse.GP, r, pixel_verdict="AI-generated")
+        self.assertEqual((f["verdict"], f["basis"]), ("AI-generated", "pixels"))
+        self.assertTrue(any("photo of a screen" in x for x in f["reasons"]))
+
+    def test_without_the_library(self):
+        r = self.run_with("not_checked", None)
+        self.assertEqual((r["points_to"], r["strength"]), ("ai", "strong"))  # the old, unverified behavior
+        self.assertTrue(any("NOT verified" in x for x in r["evidence"]))
+
+    def test_unreadable_manifest_never_raises(self):
+        from src.provenance import verify_c2pa
+        v = verify_c2pa(png(extra=(b"caBX", c2pa_blob("X", "trainedAlgorithmicMedia"))))
+        self.assertIn(v["status"], ("unreadable", "not_checked"))
 
 
 if __name__ == "__main__":

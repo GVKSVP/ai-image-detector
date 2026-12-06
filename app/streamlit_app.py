@@ -64,19 +64,29 @@ def ask(raw: bytes, name: str, **params) -> dict:
 
 def show_verdict(res: dict):
     md = res.get("metadata") or {}
-    if md.get("strength") == "strong" and md.get("points_to") == "ai":
-        c2 = md.get("c2pa") or {}
+    c2 = md.get("c2pa") or {}
+    v = c2.get("verification") or {}
+    if md.get("strength") in ("strong", "verified") and md.get("points_to") == "ai":
         who = c2.get("claim_generator") or md.get("software") or GENERATOR_NAMES.get(md.get("generator_hint"))
         how = "C2PA" if c2.get("declares_ai") else "IPTC source type" if md.get("source_type") else "file metadata"
-        st.error(f"**File declares AI origin{': ' + plain(who) if who else ''}** ({how}, unverified)")
+        state = (f"verified, signed by {v.get('signer') or v.get('signed_by')}" if md["strength"] == "verified"
+                 else "signature valid, signer not on the trust list" if how == "C2PA" and v.get("status") == "valid"
+                 else "unverified")
+        st.error(f"**File declares AI origin{': ' + plain(who) if who else ''}** ({how}, {plain(state)})")
+    elif md.get("strength") == "verified" and md.get("points_to") == "real":
+        st.success(f"**Verified Content Credentials: camera capture**, signed by {plain(v.get('signer') or v.get('signed_by') or '?')}")
+    if v.get("status") == "tampered":
+        st.warning("**Content Credentials don't match this image**: it was changed after signing, "
+                   "or the credentials were copied from another file.")
     verdict = res["verdict"]
     st.markdown(f"## :{VERDICT_COLORS.get(verdict, 'gray')}[{verdict}]")
     st.metric("Probability AI-generated", f"{res.get('prob_ai_final', res['prob_ai']):.1%}")
     if verdict == "Uncertain":
         st.warning("The score is in the range where this model is not reliable either way.")
-    if res.get("basis") == "metadata+pixels":
-        st.info(f"This verdict comes from the file's own declaration in its metadata. "
-                f"The pixels alone say {res.get('pixel_verdict')} ({res['prob_ai']:.0%} AI).")
+    if res.get("basis") in ("metadata+pixels", "verified-c2pa+pixels"):
+        st.info(f"This verdict comes from the file's own declaration in its metadata"
+                + (" (cryptographically verified). " if res["basis"].startswith("verified") else ". ")
+                + f"The pixels alone say {res.get('pixel_verdict')} ({res['prob_ai']:.0%} AI).")
     gen = res.get("likely_generator")
     cg = res.get("custom_generator") or {}
     if cg.get("match") and gen == cg.get("name"):
