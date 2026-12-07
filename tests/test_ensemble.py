@@ -12,11 +12,11 @@ from src.model import Detector, checkpoint_identity, is_ensemble, load_detector
 BACKBONE = "test_vit"  # timm's tiny test ViT, random weights (no download)
 
 
-def save_member(path, seed, epoch, auc, size=160, mean=(0.5, 0.5, 0.5)):
+def save_member(path, seed, epoch, auc, size=160, mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5)):
     torch.manual_seed(seed)
     m = Detector(BACKBONE, pretrained=False)
     torch.save({"model": m.state_dict(), "backbone": BACKBONE, "generators": list(GENERATORS),
-                "image_size": size, "mean": list(mean), "std": [0.5, 0.5, 0.5], "epoch": epoch,
+                "image_size": size, "mean": list(mean), "std": list(std), "epoch": epoch,
                 "val": {"auc": auc}}, path)
 
 
@@ -59,9 +59,25 @@ class TestEnsemble(unittest.TestCase):
         self.assertEqual((ck["epoch"], ck["val"]["auc"]), (ident["epoch"], ident["val_auc"]))
         self.assertEqual(checkpoint_identity(self.a), {"epoch": 6, "val_auc": 0.98})
 
+    def test_other_normalization(self):
+        # member b trained with other statistics (as DINOv3 vs CLIP): it must see the image as it would alone
+        mean_b, std_b = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
+        save_member(self.b, 1, 5, 0.96, mean=mean_b, std=std_b)
+        ens, _ = load_detector(self.spec)
+        (ma, _), (mb, _) = load_detector(self.a), load_detector(self.b)
+        img = torch.rand(2, 3, 160, 160)  # pixels in [0, 1]
+        t = lambda v: torch.tensor(v).view(1, 3, 1, 1)
+        xa, xb = (img - 0.5) / 0.5, (img - t(mean_b)) / t(std_b)
+        with torch.no_grad():
+            lb, lg = ens(xa)
+            la, ga = ma(xa)
+            lbb, gb = mb(xb)
+        torch.testing.assert_close(lb, (la + lbb) / 2)
+        torch.testing.assert_close(lg, (ga + gb) / 2)
+
     def test_mismatch_and_single_member(self):
-        save_member(self.b, 1, 5, 0.96, mean=(0.4, 0.5, 0.5))
-        with self.assertRaisesRegex(ValueError, "differs in mean"):
+        save_member(self.b, 1, 5, 0.96, size=128)
+        with self.assertRaisesRegex(ValueError, "differs in image_size"):
             load_detector(self.spec)
         self.spec.write_text(json.dumps({"members": [str(self.a)]}), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "at least 2"):

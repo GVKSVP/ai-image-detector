@@ -150,7 +150,9 @@ def evaluate(folder="data/raw/video_test", ckpt="checkpoints/v2/best.pt", n_fram
         rows.append(row)
         if i % 25 == 0:
             print(f"{i}/{len(paths)} {time.perf_counter() - t0:.0f} s", flush=True)
-    out = out or str(Path(folder) / f"results_{Path(ckpt).parent.name}.csv")
+    from src.model import ENSEMBLE_SUFFIX, is_ensemble  # name: the checkpoint's folder, or the ensemble spec's name
+    tag = Path(ckpt).name[:-len(ENSEMBLE_SUFFIX)] if is_ensemble(ckpt) else Path(ckpt).parent.name
+    out = out or str(Path(folder) / f"results_{tag}.csv")
     keys = sorted({k for r in rows for k in r}, key=lambda k: (k not in ("path", "label", "group"), k))
     with open(out, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, keys)

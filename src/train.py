@@ -109,7 +109,7 @@ def param_groups(model, tc):
         if not p.requires_grad:
             continue
         part = "backbone" if name.startswith("backbone.") else "heads"
-        nd = no_decay_on and (p.ndim <= 1 or "pos_embed" in name or "cls_token" in name)
+        nd = no_decay_on and (p.ndim <= 1 or "pos_embed" in name or "cls_token" in name or "reg_token" in name)
         groups.setdefault((part, nd), []).append(p)
     return [{"params": ps, "lr": tc["lr_backbone"] if part == "backbone" else tc["lr_heads"],
              "weight_decay": 0.0 if nd else tc["weight_decay"]}

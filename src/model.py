@@ -59,18 +59,36 @@ ENSEMBLE_SUFFIX = ".ens.json"  # e.g. checkpoints/ensemble/v2v3.ens.json: {"memb
 
 
 class Ensemble(nn.Module):
-    """Members with the same classes, input size and normalization; the binary and generator logits are
-    the mean of theirs. Member 0 supplies the features (fingerprints) and the Grad-CAM layer."""
+    """Members with the same classes and input size; the binary and generator logits are the mean of
+    theirs. The input is normalized as member 0 expects; a member trained with another mean / std (e.g.
+    DINOv3: ImageNet statistics, CLIP: its own) gets it re-normalized. Member 0 supplies the features
+    (fingerprints) and the Grad-CAM layer."""
 
-    def __init__(self, members):
+    def __init__(self, members, norms=None):
         super().__init__()
         self.members = nn.ModuleList(members)
         self.backbone = self.members[0].backbone  # the same module, not a copy
+        # per member i > 0: x_i = x * a + b turns member 0's normalization into member i's (None = same)
+        self.renorm = [None]
+        for i in range(1, len(members)):
+            if norms is None or [list(v) for v in norms[i]] == [list(v) for v in norms[0]]:
+                self.renorm.append(None)
+            else:
+                (m0, s0), (mi, si) = norms[0], norms[i]
+                t = lambda v: torch.tensor(v, dtype=torch.float32).view(1, 3, 1, 1)
+                self.register_buffer(f"renorm_a{i}", t(s0) / t(si))
+                self.register_buffer(f"renorm_b{i}", (t(m0) - t(mi)) / t(si))
+                self.renorm.append(i)
+
+    def _input(self, x, i):
+        if self.renorm[i] is None:
+            return x
+        return x * getattr(self, f"renorm_a{i}").to(x.dtype) + getattr(self, f"renorm_b{i}").to(x.dtype)
 
     def logits_and_features(self, x):
         f = self.members[0].backbone(x)
         outs = [(self.members[0].binary_head(f).squeeze(1), self.members[0].gen_head(f))]
-        outs += [m(x) for m in self.members[1:]]
+        outs += [m(self._input(x, i)) for i, m in enumerate(self.members) if i > 0]
         return (torch.stack([o[0] for o in outs]).mean(0), torch.stack([o[1] for o in outs]).mean(0), f)
 
     def forward(self, x):
@@ -104,14 +122,15 @@ def _load_ensemble(path, device):
     first = loaded[0][1]
     norm = lambda v: list(v) if isinstance(v, (list, tuple)) else v
     for m, (_, ck) in zip(ensemble_members(path)[1:], loaded[1:]):
-        for k in ("generators", "image_size", "mean", "std"):
+        for k in ("generators", "image_size"):  # mean / std may differ: the ensemble re-normalizes
             if norm(ck[k]) != norm(first[k]):
                 raise ValueError(f"{path}: member {m} differs in {k}")
     ids = [{"epoch": ck.get("epoch"), "val_auc": ck["val"]["auc"]} for _, ck in loaded]
     ck = {k: first[k] for k in ("generators", "image_size", "mean", "std", "backbone")}
     ck.update(epoch="+".join(str(i["epoch"]) for i in ids), val={"auc": sum(i["val_auc"] for i in ids) / len(ids)},
               members=ensemble_members(path))
-    return Ensemble([m for m, _ in loaded]).to(device).eval(), ck
+    norms = [(ck_i["mean"], ck_i["std"]) for _, ck_i in loaded]
+    return Ensemble([m for m, _ in loaded], norms).to(device).eval(), ck
 
 
 def load_detector(ckpt_path, device="cpu"):
