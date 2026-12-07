@@ -114,5 +114,44 @@ class TestInspectVideo(unittest.TestCase):
             self.assertIsInstance(provenance.inspect_video(raw), dict)
 
 
+class TestEvaluate(unittest.TestCase):
+    def test_folder_report(self):
+        class Stub:  # stands in for the model: brighter clips score higher
+            def __init__(self, ckpt, scan_default=None):
+                pass
+
+            def use_scan(self, scan):
+                return False
+
+            def predict_video(self, raw, n_frames=16, mode=None):
+                frames, info = video.read_frames(raw, n_frames)
+                p = float(np.mean([np.asarray(f).mean() for _, f in frames]) / 255)
+                cut = {"cautious": 0.8, "balanced": 0.5, "sensitive": 0.3}[mode]
+                v = "AI-generated" if p >= cut else "Real"
+                return {"verdict": v, "prob_ai": p, "basis": "pixels", "video": info,
+                        "frames": [{"verdict": v} for _ in frames]}
+
+        with tempfile.TemporaryDirectory() as d:
+            for label, group, level in (("ai", "gen", 200), ("real", "cam", 40)):
+                os.makedirs(os.path.join(d, label, group))
+                for i in range(2):
+                    fd, tmp = tempfile.mkstemp(suffix=".mp4")
+                    os.close(fd)
+                    w = cv2.VideoWriter(tmp, cv2.VideoWriter_fourcc(*"mp4v"), 10, (64, 48))
+                    for _ in range(6):
+                        w.write(np.full((48, 64, 3), level + i, np.uint8))
+                    w.release()
+                    os.replace(tmp, os.path.join(d, label, group, f"c{i}.mp4"))
+            with open(os.path.join(d, "ai", "gen", "broken.mp4"), "wb") as f:
+                f.write(b"not a video")
+            with mock.patch("src.predictor.Predictor", Stub):
+                rows = video.evaluate(d, "x/best.pt", n_frames=4, out=os.path.join(d, "r.csv"))
+            self.assertEqual(len(rows), 5)
+            self.assertEqual(sum("error" in r for r in rows), 1)
+            ok = [r for r in rows if "prob_ai" in r]
+            self.assertTrue(all(r["verdict_balanced"] == ("AI-generated" if r["label"] == "ai" else "Real") for r in ok))
+            self.assertTrue(os.path.exists(os.path.join(d, "r.csv")))
+
+
 if __name__ == "__main__":
     unittest.main()

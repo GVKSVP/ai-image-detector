@@ -399,6 +399,8 @@ class Predictor:
         return w_main * lb_mean + w_exp * ze.to(lb_mean.device) + b, ze
 
     def _run(self, x):  # the model's forward pass, also returning the features both heads read (fingerprints)
+        if hasattr(self.model, "logits_and_features"):  # an ensemble: averaged logits, member 0's features
+            return self.model.logits_and_features(x)
         f = self.model.backbone(x)
         return self.model.binary_head(f).squeeze(1), self.model.gen_head(f), f
 

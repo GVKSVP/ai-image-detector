@@ -18,6 +18,8 @@ reports calibrated metrics + how often attributions of unseen generators fall be
   own temperatures and band: fit mode adds them to the JSON under "scan" (the rest stays as it was);
   eval mode reports with them.
 
+ckpt may be an ensemble spec (<name>.ens.json, see src.model): its members' logits are averaged.
+
 Logits are cached in an .npz, so --refit (no model, no images) re-fits instantly.
 
 Images go through exactly what the app does (open_rgb + eval transforms, no MatchJpeg). About half get
@@ -41,7 +43,7 @@ from torch.utils.data import DataLoader, Dataset
 from src.augment import TEST_CONDITIONS
 from src.data import build_transforms, open_rgb, scan_views
 from src.labels import IGNORE
-from src.model import load_detector
+from src.model import checkpoint_identity, load_detector
 
 CORRUPTED_SHARE = 0.5      # share of images that get a corruption
 MAX_BAND_COVERAGE = 0.06   # the "Uncertain" band may cover at most this share of images
@@ -326,9 +328,9 @@ def main():
     off = {s: t for s, t in thr.items() if t is not None and abs(t - THRESHOLD) > 0.15}
     print("threshold kept at 0.5" + (f"; sources far from it: {off} (dataset format/size bias, not the model's fault)" if off else ""))
 
-    ck = torch.load(ckpt, map_location="cpu", weights_only=False)
+    ident = checkpoint_identity(ckpt)
     cond_auc = {c: binary_metrics(p[d["condition"] == c], y[d["condition"] == c]) for c in sorted(set(d["condition"]))}
-    result = {"version": 1, "checkpoint_epoch": ck.get("epoch"), "checkpoint_val_auc": ck["val"]["auc"],
+    result = {"version": 1, "checkpoint_epoch": ident["epoch"], "checkpoint_val_auc": ident["val_auc"],
               "binary_temperature": tb, "generator_temperature": tg, "threshold": THRESHOLD,
               "uncertain_band": band, "unknown_generator_below": u, "modes": modes,
               "fitted_on": {"n": int(len(y)), "per_source": {s: int((d["source"] == s).sum()) for s in sorted(set(d["source"]))},

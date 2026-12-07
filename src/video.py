@@ -3,7 +3,8 @@ C2PA Content Credentials (Sora, Veo and others sign their videos).
 
 `read_frames(raw, n)` decodes n frames spread evenly over the video with OpenCV's bundled FFmpeg
 (MP4 / MOV / WebM / AVI / MKV). Frames larger than MAX_SIDE are downscaled (the image model was
-trained on images of about that size). `summarize(...)` turns per-frame scores into one answer.
+trained on images of about that size). `combine(...)` turns per-frame scores into one answer.
+`python -m src.video eval [folder] [checkpoint]` measures a folder of videos (folder/{ai,real}/<group>/).
 """
 import math
 import os
@@ -117,3 +118,64 @@ def partly_ai(times, verdicts):
     least 2 and at least 10% of the sampled frames (one frame alone is within the false-alarm rate)."""
     hits = [t for t, v in zip(times, verdicts) if v == "AI-generated"]
     return hits if len(hits) >= max(2, math.ceil(0.1 * len(verdicts))) else []
+
+
+def evaluate(folder="data/raw/video_test", ckpt="checkpoints/v2/best.pt", n_frames=16, out=None, scan=None):
+    """Score every video under folder/{ai,real}/<group>/ and print, per group, the share called AI and
+    Uncertain, plus AUC (real vs AI) and the rates at each alert level. Writes one CSV row per video."""
+    import csv
+    import time
+    from pathlib import Path
+
+    import pandas  # noqa: F401  (before torch: much faster start on Windows)
+    from sklearn.metrics import roc_auc_score
+
+    from src.predictor import MODES, Predictor
+    pred = Predictor(ckpt, scan_default=scan)
+    rows = []
+    paths = sorted(p for p in Path(folder).glob("*/*/*") if p.suffix.lower() in EXTENSIONS)
+    t0 = time.perf_counter()
+    for i, p in enumerate(paths):
+        raw = p.read_bytes()
+        row = {"path": p.as_posix(), "label": p.parts[-3], "group": p.parts[-2]}
+        try:
+            for m in MODES:  # the frames are scored once; the other levels only change the cut-offs
+                r = pred.predict_video(raw, n_frames=n_frames, mode=m)
+                row[f"verdict_{m}"] = r["verdict"]
+            row.update(prob_ai=r["prob_ai"], frames_ai=sum(f["verdict"] == "AI-generated" for f in r["frames"]),
+                       frames=len(r["frames"]), basis=r["basis"], codec=r["video"]["codec"],
+                       size=f"{r['video']['width']}x{r['video']['height']}", duration_s=r["video"]["duration_s"])
+        except ValueError as e:
+            row["error"] = str(e)
+        rows.append(row)
+        if i % 25 == 0:
+            print(f"{i}/{len(paths)} {time.perf_counter() - t0:.0f} s", flush=True)
+    out = out or str(Path(folder) / f"results_{Path(ckpt).parent.name}.csv")
+    keys = sorted({k for r in rows for k in r}, key=lambda k: (k not in ("path", "label", "group"), k))
+    with open(out, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, keys)
+        w.writeheader()
+        w.writerows(rows)
+    ok = [r for r in rows if "prob_ai" in r]
+    print(f"\n{len(ok)} of {len(rows)} videos scored ({ckpt}, {n_frames} frames, scan {pred.use_scan(scan)}); rows -> {out}")
+    print(f"{'group':28s} {'n':>4s}  " + "  ".join(f"{m[:4]} AI / Unc" for m in MODES) + "  mean P(AI)")
+    for label, group in sorted({(r["label"], r["group"]) for r in ok}):
+        g = [r for r in ok if (r["label"], r["group"]) == (label, group)]
+        rates = "  ".join(f"{np.mean([r[f'verdict_{m}'] == 'AI-generated' for r in g]):6.0%} / "
+                          f"{np.mean([r[f'verdict_{m}'] == 'Uncertain' for r in g]):3.0%}" for m in MODES)
+        print(f"{label + '/' + group:28s} {len(g):4d}  {rates}  {np.mean([r['prob_ai'] for r in g]):.2f}")
+    y = [r["label"] == "ai" for r in ok]
+    if 0 < sum(y) < len(y):
+        print(f"AUC real vs AI: {roc_auc_score(y, [r['prob_ai'] for r in ok]):.3f}")
+    return rows
+
+
+if __name__ == "__main__":
+    import sys
+    a = sys.argv[1:]
+    if not a or a[0] != "eval":
+        sys.exit("python -m src.video eval [folder] [checkpoint] [--n-frames 16] [--scan true|false]")
+    opts = {k: a[a.index(k) + 1] for k in ("--n-frames", "--scan") if k in a}
+    pos = [x for x in a[1:] if not x.startswith("--") and x not in opts.values()]
+    evaluate(*pos[:2], n_frames=int(opts.get("--n-frames", 16)),
+             scan=None if "--scan" not in opts else opts["--scan"] == "true")

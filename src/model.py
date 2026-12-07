@@ -1,4 +1,9 @@
-"""Two-head detector: real/fake + which generator."""
+"""Two-head detector: real/fake + which generator. An ensemble of several is described by a small JSON
+spec (ENSEMBLE_SUFFIX) and loads like a checkpoint: load_detector(spec) gives one model whose logits are
+the members' average."""
+import json
+from pathlib import Path
+
 import timm
 import torch
 from torch import nn
@@ -50,7 +55,68 @@ def load_weights(model: Detector, ckpt) -> str:
     return f"loaded {k} generator rows into a {head.out_features}-class head" if k < head.out_features else "loaded all weights"
 
 
+ENSEMBLE_SUFFIX = ".ens.json"  # e.g. checkpoints/ensemble/v2v3.ens.json: {"members": ["checkpoints/v2/best.pt", ...]}
+
+
+class Ensemble(nn.Module):
+    """Members with the same classes, input size and normalization; the binary and generator logits are
+    the mean of theirs. Member 0 supplies the features (fingerprints) and the Grad-CAM layer."""
+
+    def __init__(self, members):
+        super().__init__()
+        self.members = nn.ModuleList(members)
+        self.backbone = self.members[0].backbone  # the same module, not a copy
+
+    def logits_and_features(self, x):
+        f = self.members[0].backbone(x)
+        outs = [(self.members[0].binary_head(f).squeeze(1), self.members[0].gen_head(f))]
+        outs += [m(x) for m in self.members[1:]]
+        return (torch.stack([o[0] for o in outs]).mean(0), torch.stack([o[1] for o in outs]).mean(0), f)
+
+    def forward(self, x):
+        return self.logits_and_features(x)[:2]
+
+
+def is_ensemble(path) -> bool:
+    return str(path).endswith(ENSEMBLE_SUFFIX)
+
+
+def checkpoint_identity(path) -> dict:
+    """What a calibration file is tied to: {"epoch", "val_auc"}. For an ensemble, from its members."""
+    if is_ensemble(path):
+        ids = [checkpoint_identity(m) for m in ensemble_members(path)]
+        return {"epoch": "+".join(str(i["epoch"]) for i in ids),
+                "val_auc": sum(i["val_auc"] for i in ids) / len(ids)}
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    return {"epoch": ck.get("epoch"), "val_auc": ck["val"]["auc"]}
+
+
+def ensemble_members(path) -> list:
+    spec = json.loads(Path(path).read_text(encoding="utf-8"))
+    members = spec["members"]
+    if len(members) < 2:
+        raise ValueError(f"{path}: an ensemble needs at least 2 members")
+    return members
+
+
+def _load_ensemble(path, device):
+    loaded = [load_detector(m, device) for m in ensemble_members(path)]
+    first = loaded[0][1]
+    norm = lambda v: list(v) if isinstance(v, (list, tuple)) else v
+    for m, (_, ck) in zip(ensemble_members(path)[1:], loaded[1:]):
+        for k in ("generators", "image_size", "mean", "std"):
+            if norm(ck[k]) != norm(first[k]):
+                raise ValueError(f"{path}: member {m} differs in {k}")
+    ids = [{"epoch": ck.get("epoch"), "val_auc": ck["val"]["auc"]} for _, ck in loaded]
+    ck = {k: first[k] for k in ("generators", "image_size", "mean", "std", "backbone")}
+    ck.update(epoch="+".join(str(i["epoch"]) for i in ids), val={"auc": sum(i["val_auc"] for i in ids) / len(ids)},
+              members=ensemble_members(path))
+    return Ensemble([m for m, _ in loaded]).to(device).eval(), ck
+
+
 def load_detector(ckpt_path, device="cpu"):
+    if is_ensemble(ckpt_path):
+        return _load_ensemble(ckpt_path, device)
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     gens = checkpoint_generators(ckpt)
     m = Detector(ckpt["backbone"], pretrained=False, num_generators=len(gens))

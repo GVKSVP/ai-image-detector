@@ -108,6 +108,19 @@ python -m src.train configs/config.yaml --resume
 - The best checkpoint is the one with the highest validation AUC + 0.5 × generator accuracy.
 - Quick check of the whole pipeline: `python -m src.train configs/smoke.yaml` (one 60-step epoch → `checkpoints/smoke.pt`).
 
+### Stage 3 and the ensemble
+
+Stage 3 (`configs/stage3.yaml`, `python -m src.pipeline stage3`) fine-tunes the stage-2 model for 5 epochs with more data for the weakest generators (Rapidata Recraft / Ideogram / FLUX.2 / Midjourney sets, CommunityForensics' commercial generators, 6 more OpenFake shards) and a screenshot step in the training corruptions. It fixed screenshots, but it also flags about twice as many real test photos at the same alert level. Averaging the two models fixes that:
+
+```bash
+# checkpoints/ensemble/v2v3.ens.json: {"members": ["checkpoints/v2/best.pt", "checkpoints/v3/best.pt"]}
+python -m src.calibrate configs/stage3.yaml checkpoints/ensemble/v2v3.ens.json          # -> v2v3.ens.calib.json
+python -m src.calibrate configs/stage3.yaml checkpoints/ensemble/v2v3.ens.json --scan
+python -m src.evaluate configs/stage3.yaml checkpoints/ensemble/v2v3.ens.json reports/ens
+```
+
+A `<name>.ens.json` file lists checkpoints with the same classes and input format; it loads like a checkpoint everywhere (calibration, evaluation, the app, `src.video eval`). The binary and generator logits are the members' mean; the first member supplies the Grad-CAM layer and the fingerprint features. It runs each image through both models, so the model step takes about twice as long.
+
 ### Unattended stage 2
 
 ```bash
@@ -240,7 +253,7 @@ uvicorn api.main:app                  # API: http://127.0.0.1:8000  (interactive
 streamlit run app/streamlit_app.py    # UI:  http://localhost:8501
 ```
 
-- **Which model:** the `CHECKPOINT` environment variable if it is set. Otherwise `train.checkpoint` from `configs/config.yaml` (`checkpoints/v2/best.pt`) if that file exists, otherwise `checkpoints/best.pt`. Class names come from the checkpoint.
+- **Which model:** the `CHECKPOINT` environment variable if it is set. Otherwise the stage-2 + stage-3 ensemble `checkpoints/ensemble/v2v3.ens.json` if it and both member checkpoints exist (section 3), else `train.checkpoint` from `configs/config.yaml` (`checkpoints/v2/best.pt`) if that file exists, otherwise `checkpoints/best.pt`. Class names come from the checkpoint.
 - **UI → API:** the UI sends images to `API_URL` (default `http://127.0.0.1:8000`) and accepts JPG, PNG and WebP images and MP4, MOV, WebM, AVI and MKV videos. Streamlit listens on all network interfaces by default; add `--server.address 127.0.0.1` to keep it on your machine.
 - **API:**
   - `GET /health` returns `{"ok": true, "device": ..., "model": {"checkpoint", "epoch", "calibrated", "scan_available", "scan_default", "expert"}}`. A 503 from `/feedback` means the server's feedback folder is not writable.
@@ -254,7 +267,7 @@ streamlit run app/streamlit_app.py    # UI:  http://localhost:8501
   curl -F "file=@photo.jpg" http://127.0.0.1:8000/analyze     # Windows PowerShell: curl.exe
   ```
 - Without the scan, the model judges the central square of the image: the short side is resized to 224 px, then the center is cropped. The Grad-CAM heatmap is always drawn over that central square. The spectrum is computed on a 512 × 512 crop from the center of the image at its own resolution, because resizing would hide the fine periodic traces generators leave. Metadata is only a hint, because it is easy to strip or fake.
-- **Speed** (RTX 5060 Laptop GPU, fp16, measured with the final model): a verdict takes 16–67 ms inside the predictor (15–85 ms through the API), or 25–83 ms with the whole-image scan. With explanations and the survival test (`image_format=jpeg`) it takes 25–130 ms, or 115–240 ms with the scan and the AI map. Decoding a large photo is a big part of it (28–40 ms for a 1024 px PNG or a 20 MP JPEG). Verdict and Grad-CAM come from one model pass. The UI shows the verdict first and the explanations after. `python -m src.benchmark` measures each step. The API runs one warm-up pass when it starts, so the first request is as fast as the rest. It uses under 2 GB of GPU memory.
+- **Speed** (RTX 5060 Laptop GPU, fp16, measured with the final model): a verdict takes 16–67 ms inside the predictor (15–85 ms through the API), or 25–83 ms with the whole-image scan. With explanations and the survival test (`image_format=jpeg`) it takes 25–130 ms, or 115–240 ms with the scan and the AI map. Decoding a large photo is a big part of it (28–40 ms for a 1024 px PNG or a 20 MP JPEG). Verdict and Grad-CAM come from one model pass. The UI shows the verdict first and the explanations after. These numbers are for the stage-2 model alone; the default v2 + v3 ensemble runs both models, so the model step doubles (11 views: 18 → 36 ms): a verdict with the scan takes 47–118 ms, and 194–339 ms with explanations and the AI map. `python -m src.benchmark` measures each step. The API runs one warm-up pass when it starts, so the first request is as fast as the rest. It uses under 2 GB of GPU memory.
 
 ### Videos
 
@@ -265,11 +278,23 @@ streamlit run app/streamlit_app.py    # UI:  http://localhost:8501
 
 The video's own C2PA Content Credentials are checked as for images (`provenance.inspect_video`); no other video metadata is read.
 
-**Limits:** the model was trained on still images, not on video frames, and video tests so far used synthetic clips (photos and generated stills panned across, encoded with OpenCV's `mp4v`): a generated still → AI 0.99, a real photo → Real 0.02, 1 s of generated footage inside a real clip → a visible bump (0.36, 0.61) but a "Real" verdict at 16 frames. Real generated video (motion, temporal codecs) is not yet measured; treat video verdicts as a first look. Speed: ~1 s for 16 frames of 960 × 540 on the GPU (decoding ~0.2–0.4 s).
+**Tested on real video** (`python -m src.video eval <folder> <checkpoint>`: every clip in `<folder>/<real|ai>/<group>/` at the 3 alert levels, per-group rates and AUC, one CSV row per clip). 260 AI clips from 9 generators (Rapidata's text-to-video preference set: Sora, Veo 2, Veo 3, Runway Gen-3 Alpha, Pika, Pika 2.2, Luma Ray2, Hunyuan, Wan 2.1) and 160 real clips (Kinetics YouTube clips, Pexels stock footage), 16 frames each, never used for training. Stage-2 model, balanced level: Sora, Runway 100 % called AI (both also carry signed Content Credentials), Pika 90 %, Veo 2 90 %, Wan 2.1 75 %, Hunyuan 60 %, Veo 3 57 %, Ray2 55 %; real clips called AI 1–2 %. From the pixels alone (no metadata), AUC 0.948 (stage 3: 0.956, but 4–5 % of real clips called AI). **The app's ensemble: AUC 0.960**, Veo 3 68 %, Ray2 60 %, Hunyuan 65 % called AI, real clips 2–3 %; with at most 5 % of real clips flagged it catches 87 % of the AI clips (stage 2: 83 %, stage 3: 85 %). Caveat: the AI and real clips come from different sources, so they also differ in resolution and length. The model was trained on still images only, and 1 s of generated footage inside a real clip (a synthetic test) shows as a bump but not an AI verdict at 16 frames. Speed: ~1 s for 16 frames of 960 × 540 on the GPU (decoding ~0.2–0.4 s).
 
 **Docker / Hugging Face Space:** see [deploy/README_DEPLOY.md](deploy/README_DEPLOY.md) (CPU and GPU images, `docker compose up --build`, one-port Space). Weights are never inside the image.
 
-## Results (stage-2 model, 5,000 images per test set)
+## Results
+
+**The app's model: stage 2 + stage 3, averaged** (whole-image scan, balanced alert level, each model with its own calibration fitted on val; test = 2,000 OpenFake test + 2,000 Reddit images, never trained on):
+
+| Model | Real photos flagged as AI | AI images caught | Test AUC (OpenFake test · Reddit) |
+|---|---|---|---|
+| stage 2 | 1.21 % | 65.5 % | 0.972 · 0.961 |
+| stage 3 | 2.50 % | 72.4 % | 0.974 · 0.954 |
+| **ensemble** | **1.21 %** | **68.9 %** | **0.976 · 0.962** |
+
+On the robustness tests (5,000 images per source, 16 conditions incl. screenshots and photos of a screen) the ensemble's AUC is within 0.002 of the better single model in 45 of 48 cases; mean AUC on Reddit 0.927 (stage 2 0.921, stage 3 0.917) and on OpenFake test 0.978 (0.971, 0.976). Screenshots (AUC, stage 2 → ensemble): CIFAKE 600 px + JPEG 80 0.957 → 0.992, ArtiFact 0.933 → 0.964, Reddit 0.835 → 0.876. Benchmark cards: `reports/ens/model_card.md` (ensemble), `reports/v3/model_card.md` (stage 3).
+
+### Stage-2 model (5,000 images per test set)
 
 | Test set | Accuracy / AUC |
 |---|---|
