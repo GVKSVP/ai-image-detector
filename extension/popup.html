@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  body { width: 320px; margin: 0; padding: 14px 16px; background: #121826; color: #e6e9f2;
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  h1 { font-size: 15px; margin: 0 0 10px; display: flex; align-items: center; gap: 8px; }
+  h1 img { width: 20px; height: 20px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #6b7280; display: inline-block; margin-right: 6px; }
+  .ok { background: #22c55e; } .bad { background: #ef4444; }
+  label { display: block; color: #8b93a7; font-size: 12px; margin: 10px 0 4px; text-transform: uppercase; letter-spacing: .6px; }
+  input, select { width: 100%; box-sizing: border-box; background: #182033; color: #e6e9f2; border: 1px solid #263049;
+                  border-radius: 8px; padding: 6px 8px; font: inherit; }
+  .row { display: flex; gap: 8px; margin-top: 12px; }
+  button, a.btn { flex: 1; text-align: center; background: #182033; color: #e6e9f2; border: 1px solid #263049; border-radius: 8px;
+                  padding: 6px 8px; font: inherit; cursor: pointer; text-decoration: none; }
+  button.primary { background: #6366f1; border-color: #6366f1; color: #fff; }
+  .last { margin-top: 14px; padding-top: 12px; border-top: 1px solid #263049; font-size: 13px; }
+  .v { font-weight: 800; font-size: 16px; }
+  .ai { color: #ef4444; } .real { color: #22c55e; } .unc { color: #f59e0b; } .err { color: #ef4444; }
+  .muted { color: #8b93a7; font-size: 12px; word-break: break-all; }
+  .hint { color: #8b93a7; font-size: 12px; margin-top: 10px; }
+</style>
+</head>
+<body>
+  <h1><img src="icons/icon48.png" alt="">AI Image Detector</h1>
+  <div id="status"><span class="dot" id="dot"></span><span id="statusText">Checking the detector…</span></div>
+  <label for="mode">Alert level</label>
+  <select id="mode">
+    <option value="cautious">Cautious: fewest false alarms</option>
+    <option value="balanced">Balanced (default)</option>
+    <option value="sensitive">Sensitive: catches the most AI images</option>
+  </select>
+  <label for="server">Detector address</label>
+  <input id="server" type="url" spellcheck="false">
+  <div class="row"><button class="primary" id="save">Save</button><a class="btn" id="open" target="_blank" rel="noopener">Open website</a></div>
+  <div class="hint">Right-click any image on a web page and choose <b>Check if AI-generated</b>.</div>
+  <div class="last" id="last" hidden></div>
+  <script src="popup.js"></script>
+</body>
+</html>

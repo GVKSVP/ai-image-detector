@@ -22,7 +22,7 @@ from typing import Literal
 
 from PIL import Image
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from src.labels import GENERATORS
 from src.model import default_checkpoint
@@ -62,6 +62,27 @@ class ResultCache:
 
 
 app = FastAPI(title="AI Image Detector")
+
+# Any website open in the browser could otherwise send form POSTs to this server on 127.0.0.1 (e.g. write
+# files through /feedback). Browsers send an Origin header with such requests: allow only this server's own
+# pages, browser extensions (the detector's extension) and origins listed in ALLOWED_ORIGINS (comma-separated).
+# Requests without Origin (curl, scripts, the Streamlit app's server-side calls) are not affected.
+EXTENSION_ORIGINS = ("chrome-extension://", "moz-extension://", "safari-web-extension://")
+ALLOWED_ORIGINS = {o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()}
+
+
+def origin_allowed(origin: str, host: str) -> bool:
+    return (origin.split("://", 1)[-1] == host or origin.startswith(EXTENSION_ORIGINS)
+            or origin.rstrip("/") in ALLOWED_ORIGINS)
+
+
+@app.middleware("http")
+async def same_origin_only(request, call_next):
+    origin = request.headers.get("origin")
+    if origin and request.method not in ("GET", "HEAD", "OPTIONS") and \
+            not origin_allowed(origin, request.headers.get("host", "")):
+        return JSONResponse({"detail": "Requests from other websites are not accepted"}, status_code=403)
+    return await call_next(request)
 predictor = Predictor(default_checkpoint(), device=os.getenv("DEVICE") or None,
                       scan_default={"on": True, "off": False}.get(os.getenv("SCAN", "auto").lower()))
 predictor.warmup()  # so the first request is as fast as the rest

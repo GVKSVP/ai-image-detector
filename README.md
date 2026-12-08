@@ -272,6 +272,13 @@ The **website** (`web/index.html`, served by the API itself at `/`, no internet 
 - Images: tabs for the original (hover it to see the score of each of the 9 scanned regions), the AI map, the Grad-CAM heatmap and the frequency spectrum; the survival test; the reasons; metadata and the Content Credentials (C2PA) check; "Is this verdict wrong?" saves a correction.
 - Videos: the player and the AI score of every checked frame over time; click a point to jump there.
 
+**Browser extension** (`extension/`, Chrome / Edge / Brave): right-click any image on any web page → **Check if AI-generated**. The extension downloads the image itself and sends it to the detector on your computer; a card on the page shows the verdict, confidence, likely generator and the main reasons, and the toolbar button shows the last result, whether the detector is running, the alert level and the detector address.
+- Install: open `chrome://extensions` (Edge: `edge://extensions`), switch on **Developer mode**, click **Load unpacked** and choose the `extension` folder.
+- The detector must be running (`start_app.bat`). Images go only to the address set in the popup (default `http://127.0.0.1:8000`).
+- It asks for access to all sites because it has to download images from whatever page you right-click on; it reads nothing else.
+
+The server accepts POST requests only from its own pages, browser extensions, scripts without an `Origin` header (curl, Python) and origins listed in `ALLOWED_ORIGINS` (comma-separated). Why: otherwise any website open in the same browser could send requests to the detector on 127.0.0.1.
+
 Other ways to run it:
 ```bash
 python -m uvicorn api.main:app                  # API + website: http://127.0.0.1:8000  (API docs at /docs)
@@ -403,6 +410,7 @@ src/check_folder.py     check every image in a folder and summarize (python -m s
 src/expert.py           second expert: native-resolution noise model and its combination with the main model
 api/main.py             FastAPI backend (also serves the website at /)
 web/index.html          the website: one self-contained page (HTML, CSS, JavaScript)
+extension/              browser extension: right-click an image -> verdict from the local detector
 start_app.bat / .ps1    one-click start on Windows: model server + website
 app/streamlit_app.py    Streamlit UI (older)
 ```
