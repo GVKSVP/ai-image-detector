@@ -256,10 +256,20 @@ python -m src.expert fuse configs/config.yaml checkpoints/v2/best.pt --split tes
 
 In two terminals:
 
+**Easiest (Windows): double-click `start_app.bat`.** It starts the model server in its window and opens the website at http://127.0.0.1:8000/ when the models are loaded (15–30 s). Close the window to stop. Elsewhere: `python -m uvicorn api.main:app` and open http://127.0.0.1:8000/.
+
+The **website** (`web/index.html`, served by the API itself at `/`, no internet needed):
+- Drop, choose or paste (Ctrl+V) images and videos, several at once; each gets a verdict, a confidence ring and the likely generator family, and stays in the history on the left.
+- Alert level (cautious / balanced / sensitive) and the whole-image scan switch: changing them re-checks the image.
+- Images: tabs for the original (hover it to see the score of each of the 9 scanned regions), the AI map, the Grad-CAM heatmap and the frequency spectrum; the survival test; the reasons; metadata and the Content Credentials (C2PA) check; "Is this verdict wrong?" saves a correction.
+- Videos: the player and the AI score of every checked frame over time; click a point to jump there.
+
+Other ways to run it:
 ```bash
-uvicorn api.main:app                  # API: http://127.0.0.1:8000  (interactive docs at /docs)
-streamlit run app/streamlit_app.py    # UI:  http://localhost:8501
+python -m uvicorn api.main:app                  # API + website: http://127.0.0.1:8000  (API docs at /docs)
+python -m streamlit run app/streamlit_app.py    # the older Streamlit UI: http://localhost:8501 (needs the API running)
 ```
+`python -m ...` also works when `uvicorn` / `streamlit` were installed outside the virtual environment (no `uvicorn.exe` in `.venv\Scripts`).
 
 - **Which model:** the `CHECKPOINT` environment variable if it is set. Otherwise the first of these ensembles whose spec and member checkpoints all exist (section 3): `checkpoints/ensemble/v2v3dino.ens.json` (stage 2 + stage 3 + DINOv3), then `checkpoints/ensemble/v2v3.ens.json` (stage 2 + stage 3); else `train.checkpoint` from `configs/config.yaml` (`checkpoints/v2/best.pt`) if that file exists, otherwise `checkpoints/best.pt`. Class names come from the checkpoint.
 - **UI → API:** the UI sends images to `API_URL` (default `http://127.0.0.1:8000`) and accepts JPG, PNG and WebP images and MP4, MOV, WebM, AVI and MKV videos. Streamlit listens on all network interfaces by default; add `--server.address 127.0.0.1` to keep it on your machine.
@@ -382,8 +392,10 @@ src/provenance.py       file metadata: EXIF, XMP / IPTC source type, PNG generat
 src/fingerprints.py     teach a new generator from example images (fingerprint bank)
 src/video.py            video: frame sampling, combining frame scores
 src/expert.py           second expert: native-resolution noise model and its combination with the main model
-api/main.py             FastAPI backend
-app/streamlit_app.py    Streamlit UI
+api/main.py             FastAPI backend (also serves the website at /)
+web/index.html          the website: one self-contained page (HTML, CSS, JavaScript)
+start_app.bat / .ps1    one-click start on Windows: model server + website
+app/streamlit_app.py    Streamlit UI (older)
 ```
 
 `data/`, `checkpoints/` and `reports/` are created locally and are not tracked by git.

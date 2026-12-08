@@ -23,6 +23,7 @@ from typing import Literal
 import yaml
 from PIL import Image
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
 
 from src.labels import GENERATORS
 from src.model import ensemble_members
@@ -99,6 +100,17 @@ Mode = Literal["cautious", "balanced", "sensitive"]
 
 def _key(raw: bytes, explain: bool, image_format: str, scan: bool, mode: str):
     return hashlib.sha256(raw).hexdigest(), explain, image_format if explain else None, scan, mode
+
+
+WEBSITE = Path(__file__).resolve().parent.parent / "web" / "index.html"  # the browser front end (one self-contained file)
+
+
+@app.get("/", include_in_schema=False)
+def website():
+    """The website: open http://127.0.0.1:8000/ in a browser. It calls the endpoints below from the same server."""
+    if not WEBSITE.exists():
+        raise HTTPException(404, "web/index.html is missing; the API endpoints still work (see /docs)")
+    return FileResponse(WEBSITE, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/health")

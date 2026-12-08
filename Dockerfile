@@ -19,6 +19,7 @@ RUN pip install torch torchvision --index-url https://download.pytorch.org/whl/c
 
 COPY api ./api
 COPY app ./app
+COPY web ./web
 COPY src ./src
 COPY configs ./configs
 COPY deploy/start.sh ./deploy/start.sh

@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Image Detector</title>
+<style>
+  :root {
+    --bg: #0b0f17; --panel: #121826; --panel2: #182033; --line: #263049; --text: #e6e9f2; --muted: #8b93a7;
+    --ai: #ef4444; --real: #22c55e; --unc: #f59e0b; --accent: #6366f1; --accent2: #818cf8;
+    --radius: 14px; --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  button, select, input { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  a { color: var(--accent2); }
+
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 24px; border-bottom: 1px solid var(--line);
+           background: rgba(11,15,23,.85); backdrop-filter: blur(8px); position: sticky; top: 0; z-index: 10; flex-wrap: wrap; }
+  .logo { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; letter-spacing: .2px; }
+  .logo-mark { width: 30px; height: 30px; border-radius: 9px; background: conic-gradient(from 200deg, var(--real), var(--unc), var(--ai), var(--accent), var(--real));
+               display: grid; place-items: center; }
+  .logo-mark::after { content: ""; width: 14px; height: 14px; border-radius: 4px; background: var(--bg); }
+  .status { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--real); box-shadow: 0 0 8px var(--real); }
+  .dot.bad { background: var(--ai); }
+  .spacer { flex: 1; }
+  .controls { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .seg { display: inline-flex; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 3px; }
+  .seg button { background: none; border: 0; padding: 6px 12px; border-radius: 7px; color: var(--muted); }
+  .seg button.on { background: var(--accent); color: #fff; }
+  .seg button:focus-visible, .btn:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
+  .toggle { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; user-select: none; }
+  .toggle input { accent-color: var(--accent); width: 16px; height: 16px; }
+  .hint { color: var(--muted); font-size: 13px; }
+
+  main { display: grid; grid-template-columns: 260px 1fr; min-height: calc(100vh - 62px); }
+  aside { border-right: 1px solid var(--line); padding: 16px; overflow-y: auto; max-height: calc(100vh - 62px); position: sticky; top: 62px; }
+  aside h3 { margin: 4px 0 12px; font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); }
+  .hist { display: flex; flex-direction: column; gap: 8px; }
+  .hitem { display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 10px; border: 1px solid transparent;
+           background: var(--panel); text-align: left; width: 100%; }
+  .hitem:hover { border-color: var(--line); }
+  .hitem.sel { border-color: var(--accent); }
+  .thumb { width: 46px; height: 46px; border-radius: 8px; object-fit: cover; background: var(--panel2); flex: none;
+           display: grid; place-items: center; color: var(--muted); font-size: 20px; }
+  .hmeta { min-width: 0; flex: 1; }
+  .hname { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; }
+  .chip { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 8px; border-radius: 99px; margin-top: 3px;
+          background: var(--panel2); color: var(--muted); }
+  .chip.ai { background: rgba(239,68,68,.15); color: var(--ai); }
+  .chip.real { background: rgba(34,197,94,.15); color: var(--real); }
+  .chip.unc { background: rgba(245,158,11,.15); color: var(--unc); }
+  .empty-hist { color: var(--muted); font-size: 13px; }
+
+  .content { padding: 24px; max-width: 1280px; width: 100%; }
+  .drop { border: 2px dashed var(--line); border-radius: var(--radius); padding: 28px; text-align: center; transition: .15s;
+          background: linear-gradient(180deg, rgba(99,102,241,.06), transparent); cursor: pointer; }
+  .drop.over { border-color: var(--accent); background: rgba(99,102,241,.12); }
+  .drop h2 { margin: 6px 0 4px; font-size: 20px; }
+  .drop p { margin: 0; color: var(--muted); }
+  .drop .big { font-size: 34px; }
+  .drop.compact { padding: 14px; display: flex; align-items: center; justify-content: center; gap: 12px; }
+  .drop.compact h2 { font-size: 15px; margin: 0; } .drop.compact .big { font-size: 20px; } .drop.compact p { display: none; }
+  .btn { border: 1px solid var(--line); background: var(--panel2); padding: 7px 14px; border-radius: 9px; }
+  .btn:hover { border-color: var(--accent); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.small { padding: 4px 10px; font-size: 13px; }
+  .queue { margin-top: 10px; color: var(--muted); font-size: 13px; min-height: 18px; }
+
+  .result { margin-top: 20px; display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 20px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px; }
+  .card h4 { margin: 0 0 12px; font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); font-weight: 600; }
+  .stack { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+
+  .tabs { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; }
+  .tabs button { background: var(--panel2); border: 1px solid var(--line); color: var(--muted); padding: 5px 12px; border-radius: 8px; font-size: 13px; }
+  .tabs button.on { color: #fff; border-color: var(--accent); background: rgba(99,102,241,.25); }
+  .tabs button:disabled { opacity: .4; cursor: not-allowed; }
+  .viewer { position: relative; border-radius: 10px; overflow: hidden; background: #05070b; display: grid; place-items: center; min-height: 260px; }
+  .viewer img, .viewer video { max-width: 100%; max-height: 62vh; display: block; }
+  .grid-ov { position: absolute; display: grid; grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(3, 1fr); pointer-events: auto; }
+  .grid-ov div { border: 1px solid rgba(255,255,255,.18); display: grid; place-items: center; font-weight: 700; font-size: 14px;
+                 color: #fff; text-shadow: 0 1px 3px #000; opacity: 0; transition: opacity .15s; }
+  .viewer:hover .grid-ov div, .grid-ov.show div { opacity: 1; }
+  .cap { color: var(--muted); font-size: 13px; margin-top: 10px; }
+
+  .verdict { display: flex; align-items: center; gap: 16px; }
+  .vbadge { font-size: 26px; font-weight: 800; letter-spacing: .3px; }
+  .vbadge.ai { color: var(--ai); } .vbadge.real { color: var(--real); } .vbadge.unc { color: var(--unc); }
+  .vsub { color: var(--muted); font-size: 14px; }
+  .ring { --p: 0; --c: var(--muted); width: 92px; height: 92px; border-radius: 50%; flex: none;
+          background: conic-gradient(var(--c) calc(var(--p) * 1%), var(--panel2) 0); display: grid; place-items: center; transition: --p .6s; }
+  .ring span { width: 72px; height: 72px; border-radius: 50%; background: var(--panel); display: grid; place-items: center;
+               font-weight: 800; font-size: 20px; }
+  .gauge { margin-top: 16px; }
+  .gbar { position: relative; height: 10px; border-radius: 99px; background: linear-gradient(90deg, var(--real), var(--unc) 50%, var(--ai)); }
+  .gmark { position: absolute; top: -5px; width: 4px; height: 20px; background: #fff; border-radius: 2px; transform: translateX(-2px); transition: left .6s;
+           box-shadow: 0 0 6px rgba(0,0,0,.6); }
+  .glabels { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .basis { margin-top: 12px; font-size: 13px; color: var(--muted); }
+  .pill { display: inline-block; padding: 2px 9px; border-radius: 99px; background: var(--panel2); border: 1px solid var(--line); font-size: 12px; margin-right: 6px; }
+
+  .bars { display: flex; flex-direction: column; gap: 8px; }
+  .bar { display: grid; grid-template-columns: 170px 1fr 48px; gap: 10px; align-items: center; font-size: 13px; }
+  .bar .track { height: 8px; background: var(--panel2); border-radius: 99px; overflow: hidden; }
+  .bar .fill { height: 100%; background: var(--accent2); border-radius: 99px; width: 0; transition: width .6s; }
+  .bar.top .fill { background: var(--ai); }
+  .bar.top .name { font-weight: 700; }
+  .bar .val { text-align: right; color: var(--muted); font-family: var(--mono); }
+
+  ul.reasons { margin: 0; padding-left: 18px; } ul.reasons li { margin: 4px 0; }
+  .kv { display: grid; grid-template-columns: 140px 1fr; gap: 6px 12px; font-size: 13px; }
+  .kv div:nth-child(odd) { color: var(--muted); }
+  .c2pa { margin-bottom: 12px; padding: 10px 12px; border-radius: 10px; font-size: 13px; border: 1px solid var(--line); }
+  .c2pa.good { border-color: rgba(34,197,94,.5); background: rgba(34,197,94,.08); }
+  .c2pa.warn { border-color: rgba(245,158,11,.5); background: rgba(245,158,11,.08); }
+  .c2pa.bad { border-color: rgba(239,68,68,.5); background: rgba(239,68,68,.08); }
+
+  .chart { width: 100%; height: 180px; display: block; }
+  .chart .pt { cursor: pointer; }
+  .chart .pt:hover { r: 6; }
+
+  .fb { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .fb select { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 5px 8px; }
+  .msg { font-size: 13px; margin-top: 8px; color: var(--muted); }
+  .err { color: var(--ai); }
+  .timing { color: var(--muted); font-size: 12px; font-family: var(--mono); margin-top: 8px; }
+  .spinner { width: 42px; height: 42px; border: 4px solid var(--panel2); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; margin: 30px auto; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .loading { text-align: center; color: var(--muted); padding: 30px; }
+  .welcome { margin-top: 24px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .welcome .card p { margin: 0; color: var(--muted); font-size: 14px; }
+  .welcome .card b { display: block; margin-bottom: 6px; }
+  footer { color: var(--muted); font-size: 12px; margin-top: 28px; }
+
+  @media (max-width: 980px) {
+    main { grid-template-columns: 1fr; }
+    aside { position: static; max-height: none; border-right: 0; border-bottom: 1px solid var(--line); }
+    .hist { flex-direction: row; overflow-x: auto; } .hitem { min-width: 200px; }
+    .result, .welcome { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo"><div class="logo-mark"></div>AI Image Detector</div>
+  <div class="status" title="Model status"><span class="dot" id="dot"></span><span id="status">Connecting to the model…</span></div>
+  <div class="spacer"></div>
+  <div class="controls">
+    <div>
+      <div class="seg" role="radiogroup" aria-label="Alert level" id="modes">
+        <button data-mode="cautious" title="Fewest false alarms: says AI only when very sure">Cautious</button>
+        <button data-mode="balanced" class="on" title="The default">Balanced</button>
+        <button data-mode="sensitive" title="Catches the most AI images, more false alarms">Sensitive</button>
+      </div>
+    </div>
+    <label class="toggle" title="Score the whole image (center, mirror and 9 tiles): more accurate, a bit slower"><input type="checkbox" id="scan" checked> Whole-image scan</label>
+  </div>
+</header>
+
+<main>
+  <aside>
+    <h3>History</h3>
+    <div class="hist" id="hist"><div class="empty-hist">Your checked images and videos appear here. Click one to see it again.</div></div>
+  </aside>
+
+  <section class="content">
+    <div class="drop" id="drop" tabindex="0" role="button" aria-label="Upload images or videos">
+      <div class="big">⬆</div>
+      <h2>Drop images or videos here, click to choose, or paste (Ctrl+V)</h2>
+      <p>JPG, PNG, WebP up to 25 MB · MP4, MOV, WebM, AVI, MKV up to 200 MB · several files at once is fine</p>
+      <input type="file" id="file" accept="image/*,video/*,.mkv" multiple hidden>
+    </div>
+    <div class="queue" id="queue"></div>
+
+    <div id="view">
+      <div class="welcome">
+        <div class="card"><b>Real or AI?</b><p>A calibrated verdict (AI-generated, Real or Uncertain) from three models combined, with how sure it is.</p></div>
+        <div class="card"><b>Which generator?</b><p>Stable Diffusion, Midjourney, OpenAI, Google, FLUX, GAN or other diffusion, or "unknown" for newer ones.</p></div>
+        <div class="card"><b>Why?</b><p>Heatmap, AI map per region, frequency spectrum, survival test and a Content Credentials (C2PA) check.</p></div>
+      </div>
+    </div>
+    <footer>Runs entirely on this computer: images are sent only to the local model server. Results are probabilities, not proof.</footer>
+  </section>
+</main>
+
+<script>
+"use strict";
+const MAX_IMG = 25 * 1024 * 1024, MAX_VID = 200 * 1024 * 1024;
+const GEN = { real: "Real", stable_diffusion: "Stable Diffusion", midjourney: "Midjourney", openai: "OpenAI (DALL·E / GPT-Image)",
+  gan: "GAN", other_diffusion: "Other diffusion", google: "Google (Imagen / Gemini)", flux: "FLUX", unknown: "Unknown / newer generator" };
+const state = { mode: "balanced", scan: true, items: [], sel: null, busy: false, queue: [] };
+const $ = (id) => document.getElementById(id);
+
+// Small DOM builder. Text always goes in as textContent: file metadata comes from the uploaded file and is never trusted as HTML.
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k === "style") e.style.cssText = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) e.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  return e;
+}
+const pct = (p, d = 0) => (p * 100).toFixed(d) + "%";
+const vclass = (v) => v === "AI-generated" ? "ai" : v === "Real" ? "real" : "unc";
+const vcolor = (v) => `var(--${vclass(v)})`;
+const isVideo = (f) => (f.type || "").startsWith("video/") || /\.(mp4|mov|webm|avi|mkv|m4v)$/i.test(f.name);
+
+// ---- model status ----
+async function health() {
+  try {
+    const h = await (await fetch("/health")).json();
+    const m = h.model || {};
+    const name = (m.checkpoint || "").includes("v2v3dino") ? "3-model ensemble (v2 + v3 + DINOv3)"
+               : (m.checkpoint || "").includes(".ens.json") ? "ensemble" : (m.checkpoint || "model");
+    $("dot").className = "dot ok";
+    $("status").textContent = `Ready · ${name} · ${String(h.device).toUpperCase()}`;
+    if (!m.scan_available) { $("scan").checked = false; $("scan").disabled = true; state.scan = false; }
+  } catch (e) {
+    $("dot").className = "dot bad";
+    $("status").textContent = "Model server not reachable: start it with start_app.bat";
+    setTimeout(health, 3000);
+  }
+}
+
+// ---- input ----
+const drop = $("drop"), fileInput = $("file");
+drop.addEventListener("click", () => fileInput.click());
+drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileInput.click(); } });
+fileInput.addEventListener("change", () => { addFiles([...fileInput.files]); fileInput.value = ""; });
+["dragenter", "dragover"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", (e) => addFiles([...e.dataTransfer.files]));
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => { e.preventDefault(); if (!drop.contains(e.target)) addFiles([...e.dataTransfer.files]); });
+document.addEventListener("paste", (e) => {
+  const files = [...(e.clipboardData?.files || [])];
+  if (files.length) addFiles(files.map((f, i) => f.name && f.name !== "image.png" ? f : new File([f], `pasted-${Date.now()}-${i}.${(f.type.split("/")[1] || "png")}`, { type: f.type })));
+});
+
+$("modes").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-mode]"); if (!b) return;
+  state.mode = b.dataset.mode;
+  for (const x of $("modes").children) { x.classList.toggle("on", x === b); x.setAttribute("aria-checked", x === b); }
+  refresh();
+});
+$("scan").addEventListener("change", () => { state.scan = $("scan").checked; refresh(); });
+
+function addFiles(files) {
+  for (const f of files) {
+    const video = isVideo(f);
+    if (!video && !(f.type || "").startsWith("image/") && !/\.(jpe?g|png|webp)$/i.test(f.name)) { note(`${f.name}: not an image or video`, true); continue; }
+    if (f.size > (video ? MAX_VID : MAX_IMG)) { note(`${f.name}: larger than ${video ? 200 : 25} MB`, true); continue; }
+    const item = { id: crypto.randomUUID ? crypto.randomUUID() : String(Math.random()), file: f, name: f.name, video,
+                   url: URL.createObjectURL(f), results: {}, errors: {} };
+    state.items.unshift(item);
+    state.queue.push(item);
+    if (!state.sel || files.length === 1) state.sel = item.id;
+  }
+  drop.classList.add("compact");
+  renderHist(); render(); pump();
+}
+
+function note(text, isErr) { const q = $("queue"); q.textContent = text; q.className = "queue" + (isErr ? " err" : ""); }
+const key = () => `${state.mode}|${state.scan}`;
+
+// ---- requests: one at a time, the selected item first ----
+async function pump() {
+  if (state.busy) return;
+  const k = key();
+  const sel = state.items.find((i) => i.id === state.sel);
+  let item = sel && !sel.results[k] && !sel.errors[k] ? sel : state.queue.find((i) => !i.results[k] && !i.errors[k]);
+  state.queue = state.queue.filter((i) => !i.results[k] && !i.errors[k]);
+  if (!item) { note(state.items.length ? `${state.items.length} file${state.items.length > 1 ? "s" : ""} checked` : ""); return; }
+  state.busy = true;
+  const left = state.queue.length;
+  note(`Analyzing ${item.name}…${left > 1 ? ` (${left - 1} more waiting)` : ""}`);
+  const q = new URLSearchParams({ mode: state.mode, scan: state.scan });
+  let url;
+  if (item.video) { q.set("n_frames", 16); url = "/analyze/video?" + q; }
+  else { q.set("explain", "true"); q.set("image_format", "jpeg"); url = "/analyze?" + q; }
+  const fd = new FormData(); fd.append("file", item.file, item.name);
+  const t0 = performance.now();
+  try {
+    const r = await fetch(url, { method: "POST", body: fd });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(typeof body.detail === "string" ? body.detail : `Server error ${r.status}`);
+    body._ms = performance.now() - t0;
+    item.results[k] = body;
+  } catch (e) {
+    item.errors[k] = e.message === "Failed to fetch" ? "The model server is not reachable. Is start_app.bat still running?" : e.message;
+  }
+  state.busy = false;
+  renderHist();
+  if (item.id === state.sel) render();
+  pump();
+}
+
+function refresh() {
+  const k = key();
+  for (const i of state.items) if (!i.results[k] && !i.errors[k] && !state.queue.includes(i)) state.queue.push(i);
+  render(); pump();
+}
+
+// ---- history ----
+function renderHist() {
+  const h = $("hist"); h.replaceChildren();
+  if (!state.items.length) { h.append(el("div", { class: "empty-hist" }, "Your checked images and videos appear here.")); return; }
+  const k = key();
+  for (const it of state.items) {
+    const r = it.results[k], err = it.errors[k];
+    const thumb = it.video ? el("div", { class: "thumb" }, "▶") : el("img", { class: "thumb", src: it.url, alt: "" });
+    const chip = r ? el("span", { class: "chip " + vclass(r.verdict) }, `${r.verdict} · ${pct(r.prob_ai_final ?? r.prob_ai)}`)
+               : err ? el("span", { class: "chip ai" }, "error") : el("span", { class: "chip" }, "analyzing…");
+    h.append(el("button", { class: "hitem" + (it.id === state.sel ? " sel" : ""), title: it.name,
+      onclick: () => { state.sel = it.id; renderHist(); render(); pump(); } },
+      thumb, el("div", { class: "hmeta" }, el("div", { class: "hname" }, it.name), chip)));
+  }
+}
+
+// ---- main view ----
+function render() {
+  const v = $("view");
+  const it = state.items.find((i) => i.id === state.sel);
+  if (!it) return;
+  const k = key(), r = it.results[k], err = it.errors[k];
+  v.replaceChildren();
+  if (err) {
+    v.append(el("div", { class: "result" }, el("div", { class: "card" }, el("h4", {}, it.name), el("p", { class: "err" }, err),
+      el("button", { class: "btn", onclick: () => { delete it.errors[k]; refresh(); } }, "Try again"))));
+    return;
+  }
+  if (!r) {
+    v.append(el("div", { class: "result" }, el("div", { class: "card" }, viewer(it, null)),
+      el("div", { class: "card loading" }, el("div", { class: "spinner" }), `Analyzing ${it.name}…`)));
+    return;
+  }
+  v.append(el("div", { class: "result" },
+    el("div", { class: "stack" }, viewerCard(it, r), it.video ? frameChart(it, r) : null, reasonsCard(r)),
+    el("div", { class: "stack" }, verdictCard(r, it), generatorCard(r), r.stability ? survivalCard(r) : null, metaCard(r), it.video ? null : feedbackCard(it))));
+}
+
+function verdictCard(r, it) {
+  const p = r.prob_ai_final ?? r.prob_ai, cls = vclass(r.verdict);
+  const sub = r.verdict === "Uncertain" ? "Too close to call at this alert level"
+            : r.verdict === "AI-generated" ? `Likely made by: ${GEN[r.likely_generator] || r.likely_generator || "unknown"}` : "No signs of AI generation found";
+  const ring = el("div", { class: "ring", style: `--p:${(p * 100).toFixed(1)};--c:${vcolor(r.verdict)}` }, el("span", {}, pct(p)));
+  const basis = { "pixels": "From the pixels only", "metadata+pixels": "Pixels + metadata (Content Credentials / file info)",
+                  "verified-c2pa+pixels": "Pixels + verified Content Credentials (C2PA)" }[r.basis] || r.basis;
+  const mode = { cautious: "Cautious", balanced: "Balanced", sensitive: "Sensitive" }[r.mode] || r.mode;
+  return el("div", { class: "card" },
+    el("h4", {}, it.video ? "Verdict for the video" : "Verdict"),
+    el("div", { class: "verdict" }, ring, el("div", {}, el("div", { class: "vbadge " + cls }, r.verdict), el("div", { class: "vsub" }, sub))),
+    el("div", { class: "gauge" }, el("div", { class: "gbar" }, el("div", { class: "gmark", style: `left:${(p * 100).toFixed(1)}%` })),
+      el("div", { class: "glabels" }, el("span", {}, "Real"), el("span", {}, "Chance it is AI-generated"), el("span", {}, "AI"))),
+    el("div", { class: "basis" }, el("span", { class: "pill" }, `Alert level: ${mode}`), el("span", { class: "pill" }, basis),
+      r.pixel_verdict && r.pixel_verdict !== r.verdict ? el("span", { class: "pill" }, `Pixels alone: ${r.pixel_verdict} (${pct(r.prob_ai)})`) : null),
+    el("div", { class: "timing" }, `${r.cached ? "from cache · " : ""}${Math.round(r._ms)} ms in total` +
+      (r.image ? ` · ${r.image.width}×${r.image.height}${r.image.format ? " " + r.image.format : ""}${r.image.jpeg_quality ? " q" + r.image.jpeg_quality : ""}` : "")));
+}
+
+function generatorCard(r) {
+  const probs = Object.entries(r.generator_probs || {}).filter(([g]) => g !== "real");
+  const total = probs.reduce((s, [, p]) => s + p, 0) || 1;
+  probs.sort((a, b) => b[1] - a[1]);
+  const top = r.likely_generator;
+  return el("div", { class: "card" },
+    el("h4", {}, "Which AI family the traces look like"),
+    top === "unknown" ? el("p", { class: "hint" }, "No known family fits well: it may be a newer or unseen generator.") : null,
+    r.verdict === "Real" ? el("p", { class: "hint" }, "Shown for information: the image was judged real.") : null,
+    top && top !== "unknown" && probs.length && probs[0][0] !== top && r.basis !== "pixels"
+      ? el("p", { class: "hint" }, `The metadata names ${GEN[top] || top}; the pixel traces alone look most like ${GEN[probs[0][0]] || probs[0][0]}.`) : null,
+    el("div", { class: "bars" }, probs.map(([g, p]) => {
+      const share = p / total;
+      const fill = el("div", { class: "fill" });
+      requestAnimationFrame(() => requestAnimationFrame(() => (fill.style.width = (share * 100).toFixed(1) + "%")));
+      return el("div", { class: "bar" + (g === top ? " top" : "") }, el("span", { class: "name" }, GEN[g] || g),
+        el("div", { class: "track" }, fill), el("span", { class: "val" }, pct(share)));
+    })),
+    r.custom_generator ? el("p", { class: "hint" }, `Matches a generator you taught it: ${r.custom_generator.name || JSON.stringify(r.custom_generator)}`) : null);
+}
+
+function viewer(it, r, tab = "original") {
+  const box = el("div", { class: "viewer" });
+  if (it.video) { box.append(el("video", { src: it.url, controls: true, id: "vid-" + it.id, preload: "metadata" })); return box; }
+  const src = tab === "gradcam" ? "data:image/jpeg;base64," + r.gradcam_jpeg
+            : tab === "aimap" ? "data:image/jpeg;base64," + r.ai_map_jpeg
+            : tab === "spectrum" ? "data:image/jpeg;base64," + r.spectrum_jpeg : it.url;
+  const img = el("img", { src, alt: it.name });
+  box.append(img);
+  if (tab === "original" && r && r.scan && r.scan.tiles) {
+    const ov = el("div", { class: "grid-ov" });
+    r.scan.tiles.forEach((p, i) => {
+      const a = Math.min(.55, .15 + Math.abs(p - .5) * .8);
+      ov.append(el("div", { title: `${r.scan.tile_names?.[i] || "tile"}: ${pct(p)} AI`,
+        style: `background: ${p >= .5 ? `rgba(239,68,68,${a})` : `rgba(34,197,94,${a})`}` }, pct(p)));
+    });
+    const place = () => { ov.style.left = img.offsetLeft + "px"; ov.style.top = img.offsetTop + "px";
+                          ov.style.width = img.offsetWidth + "px"; ov.style.height = img.offsetHeight + "px"; };
+    img.addEventListener("load", place); new ResizeObserver(place).observe(box);
+    box.append(ov);
+  }
+  return box;
+}
+
+function viewerCard(it, r) {
+  const card = el("div", { class: "card" });
+  if (it.video) {
+    const vd = r.video || {};
+    card.append(el("h4", {}, it.name), viewer(it, r),
+      el("div", { class: "cap" }, `${vd.duration_s ?? "?"} s · ${vd.width}×${vd.height} · ${vd.codec || ""} · ${vd.frames_sampled} frames checked`));
+    return card;
+  }
+  const tabs = [["original", "Original", true], ["aimap", "AI map", !!r.ai_map_jpeg], ["gradcam", "Heatmap", !!r.gradcam_jpeg], ["spectrum", "Spectrum", !!r.spectrum_jpeg]];
+  const caps = {
+    original: r.scan ? "Hover the image to see the AI score of each of the 9 scanned regions (positions approximate)." : "The image you uploaded.",
+    aimap: "AI map: each scanned region tinted from green (looks real) to red (looks AI-generated).",
+    gradcam: "Heatmap (Grad-CAM): where the model looked most, on the central square it judges.",
+    spectrum: "Frequency spectrum of a 512 px center crop: regular dots or grids can be traces of a generator's upsampling.",
+  };
+  const holder = el("div"), cap = el("div", { class: "cap" });
+  const tabBar = el("div", { class: "tabs" });
+  const show = (t) => {
+    holder.replaceChildren(viewer(it, r, t)); cap.textContent = caps[t];
+    for (const b of tabBar.children) b.classList.toggle("on", b.dataset.t === t);
+  };
+  for (const [t, label, ok] of tabs) tabBar.append(el("button", { "data-t": t, disabled: !ok, onclick: () => show(t) }, label));
+  card.append(el("h4", {}, it.name), tabBar, holder, cap);
+  show(r.ai_map_jpeg ? "aimap" : "original");
+  return card;
+}
+
+function frameChart(it, r) {
+  const frames = r.frames || []; if (!frames.length) return null;
+  const W = 600, H = 180, P = 28, dur = Math.max(r.video?.duration_s || 0, ...frames.map((f) => f.time_s)) || 1;
+  const x = (t) => P + (t / dur) * (W - 2 * P), y = (p) => H - P - p * (H - 2 * P);
+  const ns = "http://www.w3.org/2000/svg";
+  const s = (tag, a, txt) => { const e = document.createElementNS(ns, tag); for (const [k, v] of Object.entries(a)) e.setAttribute(k, v); if (txt) e.textContent = txt; return e; };
+  const svg = s("svg", { viewBox: `0 0 ${W} ${H}`, class: "chart", role: "img", "aria-label": "AI score per frame over time" });
+  svg.append(s("rect", { x: P, y: y(1), width: W - 2 * P, height: y(.5) - y(1), fill: "rgba(239,68,68,.07)" }));
+  for (const p of [0, .5, 1]) {
+    svg.append(s("line", { x1: P, x2: W - P, y1: y(p), y2: y(p), stroke: "#263049", "stroke-dasharray": p === .5 ? "4 4" : "" }));
+    svg.append(s("text", { x: 4, y: y(p) + 4, fill: "#8b93a7", "font-size": 11 }, pct(p)));
+  }
+  svg.append(s("text", { x: W - P, y: H - 6, fill: "#8b93a7", "font-size": 11, "text-anchor": "end" }, `${dur.toFixed(1)} s`));
+  svg.append(s("text", { x: P, y: H - 6, fill: "#8b93a7", "font-size": 11 }, "0 s"));
+  svg.append(s("polyline", { points: frames.map((f) => `${x(f.time_s)},${y(f.prob_ai)}`).join(" "), fill: "none", stroke: "#818cf8", "stroke-width": 2.5 }));
+  for (const f of frames) {
+    const c = s("circle", { cx: x(f.time_s), cy: y(f.prob_ai), r: 4.5, fill: { ai: "#ef4444", real: "#22c55e", unc: "#f59e0b" }[vclass(f.verdict)], class: "pt" });
+    c.append(s("title", {}, `${f.time_s.toFixed(2)} s: ${pct(f.prob_ai)} AI (${f.verdict}). Click to jump there.`));
+    c.addEventListener("click", () => { const vid = document.getElementById("vid-" + it.id); if (vid) { vid.currentTime = f.time_s; vid.pause(); } });
+    svg.append(c);
+  }
+  return el("div", { class: "card" }, el("h4", {}, "AI score over time"), svg,
+    el("div", { class: "cap" }, "Each dot is a checked frame; click a dot to jump the video there. The shaded band is where a frame counts as AI."));
+}
+
+function reasonsCard(r) {
+  return el("div", { class: "card" }, el("h4", {}, "Why"), el("ul", { class: "reasons" }, (r.reasons || []).map((t) => el("li", {}, t))));
+}
+
+function survivalCard(r) {
+  const names = { "jpeg_50": "Saved as JPEG (quality 50)", "resize_0.5": "Resized to half", "blur_1.0": "Slightly blurred" };
+  return el("div", { class: "card" }, el("h4", {}, "Survival test: same image after common edits"),
+    el("div", { class: "bars" }, Object.entries(r.stability).map(([k, p]) => {
+      const fill = el("div", { class: "fill", style: `background:${p >= .5 ? "var(--ai)" : "var(--real)"}` });
+      requestAnimationFrame(() => requestAnimationFrame(() => (fill.style.width = (p * 100).toFixed(1) + "%")));
+      return el("div", { class: "bar" }, el("span", {}, names[k] || k), el("div", { class: "track" }, fill), el("span", { class: "val" }, pct(p)));
+    })),
+    el("p", { class: "hint" }, "A verdict that stays the same after these edits is more trustworthy."));
+}
+
+function metaCard(r) {
+  const m = r.metadata || {}, c = m.c2pa || {}, ver = c.verification || {};
+  const card = el("div", { class: "card" }, el("h4", {}, "Metadata and Content Credentials"));
+  if (c.present) {
+    const st = ver.status;
+    const cls = st === "trusted" ? "good" : st === "tampered" ? "bad" : "warn";
+    const head = st === "trusted" ? `Verified Content Credentials, signed by ${ver.signer || "?"}`
+               : st === "valid" ? `Valid signature by ${ver.signer || "?"} (signer not on the C2PA trust list)`
+               : st === "tampered" ? "Content Credentials present but TAMPERED or copied: not counted as evidence"
+               : `Content Credentials present (signature could not be confirmed${ver.signer ? `, signer ${ver.signer}` : ""})`;
+    card.append(el("div", { class: "c2pa " + cls }, el("b", {}, head),
+      el("div", {}, `Made with: ${c.claim_generator || "?"}${c.declares_ai ? " · declares the content as AI-generated" : ""}`)));
+  }
+  const rows = [
+    ["Camera", m.camera], ["Software", m.software], ["EXIF data", m.has_exif ? "yes" : "none"],
+    ["Source type", m.source_type], ["AI hints", (m.ai_software_hints || []).join(", ") || null],
+    ["Points to", m.points_to ? `${m.points_to}${m.strength ? ` (${m.strength})` : ""}` : null],
+  ].filter(([, v]) => v);
+  card.append(el("div", { class: "kv" }, rows.flatMap(([k, v]) => [el("div", {}, k), el("div", {}, v)])));
+  if (m.note) card.append(el("p", { class: "hint" }, m.note));
+  return card;
+}
+
+function feedbackCard(it) {
+  const msg = el("div", { class: "msg" });
+  const gen = el("select", { "aria-label": "Generator, if known" },
+    el("option", { value: "" }, "AI: generator unknown"),
+    ...["stable_diffusion", "midjourney", "openai", "google", "flux", "gan", "other_diffusion"].map((g) => el("option", { value: g }, `AI: ${GEN[g]}`)));
+  const send = async (label) => {
+    const fd = new FormData(); fd.append("file", it.file, it.name); fd.append("label", label); fd.append("generator", label === "ai" ? gen.value : "");
+    msg.className = "msg"; msg.textContent = "Saving…";
+    try {
+      const r = await fetch("/feedback", { method: "POST", body: fd }); const b = await r.json();
+      if (!r.ok) throw new Error(b.detail || r.status);
+      msg.textContent = `Saved. Thank you: ${b.total} correction${b.total === 1 ? "" : "s"} collected for the next training.`;
+    } catch (e) { msg.className = "msg err"; msg.textContent = "Not saved: " + e.message; }
+  };
+  return el("div", { class: "card" }, el("h4", {}, "Is this verdict wrong?"),
+    el("div", { class: "fb" }, el("button", { class: "btn small", onclick: () => send("real") }, "It is real"), gen,
+      el("button", { class: "btn small primary", onclick: () => send("ai") }, "It is AI-generated")),
+    msg, el("p", { class: "hint" }, "Corrections are saved on this computer and can be used to train the next model."));
+}
+
+health();
+</script>
+</body>
+</html>
