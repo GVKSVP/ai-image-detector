@@ -36,11 +36,21 @@ which is where training saves the model (`checkpoints/best.pt` is the older stag
   size limits, the token is never sent to another host. It runs all three models, so roughly three times the
   model time; the 2-model `ensemble/v2v3.ens.json` (without `dinov3/best.pt`) is lighter.
 
+## Which interface
+- **The website** (`web/index.html`, the main UI): served by the API itself at `/`. Use `MODE=api` and open the
+  API's port, e.g. `-e MODE=api -p 8000:8000` → http://localhost:8000/. One process, one port.
+- **The Streamlit UI** (older): `MODE=all` (default; Streamlit on `APP_PORT`, the API inside on 127.0.0.1) or
+  `MODE=app` with a separate API.
+- The API refuses POST requests whose `Origin` is another website (see the main README). Its own website is
+  same-origin, so this needs nothing. Behind a proxy that rewrites the `Host` header, list the public address in
+  `ALLOWED_ORIGINS` (e.g. `ALLOWED_ORIGINS=https://<user>-<space>.hf.space`) if the website shows 403 errors.
+
 ## Docker (CPU)
     docker build -t ai-image-detector .
     docker run -p 8501:8501 -v ./checkpoints:/app/checkpoints:ro \
         -e CHECKPOINT=/app/checkpoints/v2/best.pt ai-image-detector
-Open http://localhost:8501 (API on 8000 inside; add `-p 8000:8000` and `-e MODE=api` for API only).
+Open http://localhost:8501 (Streamlit; API on 8000 inside). For the website instead: `-e MODE=api -p 8000:8000`
+and open http://localhost:8000/.
 No internet is needed at start: the model is built with `pretrained=False` and filled from your file.
 
 Download instead of mounting (the folder must be writable, so no `:ro`):
@@ -63,7 +73,7 @@ Reads `./checkpoints/v2/best.pt` (where training saves the model) read-only. Edi
 You do all uploads yourself; nothing here uploads anything.
 1. Create a **model repo** on Hugging Face and upload `best.pt` (and `best.calib.json`) there.
    Public is simplest. For a private repo add a Space secret `MODEL_TOKEN` (read token).
-2. Create a Space, SDK **Docker**. Clone it, copy in `api app src configs deploy requirements.txt
+2. Create a Space, SDK **Docker**. Clone it, copy in `api app web src configs deploy requirements.txt
    Dockerfile .dockerignore`. Not `data`, `checkpoints`, `reports`.
 3. The Space `README.md` must start with:
 
@@ -80,7 +90,8 @@ You do all uploads yourself; nothing here uploads anything.
    `MODEL_URL=https://huggingface.co/<user>/<model-repo>/resolve/main/best.pt`.
    For the ensemble instead: `CHECKPOINT=/app/checkpoints/ensemble/v2v3dino.ens.json` plus `MODEL_BASE_URL` and
    `MODEL_FILES` as in "Optional files and settings".
-   The default `MODE=all` runs the API on 127.0.0.1:8000 and Streamlit on 7860.
+   **The website:** also set `MODE=api` and `API_PORT=7860`: the Space then shows the website (API on the same port).
+   Otherwise the default `MODE=all` runs the API on 127.0.0.1:8000 and Streamlit on 7860.
 5. Commit and push to the Space yourself. Free CPU Spaces work but analysis takes a few seconds.
 
 A public Space should state non-commercial / research use (OpenFake and Tiny-GenImage are NC licenses).

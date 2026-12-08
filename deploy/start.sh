@@ -1,6 +1,6 @@
 #!/bin/sh
 # Starts the detector.   MODE=api | app | all   (default: all)
-#   api : FastAPI on 0.0.0.0:$API_PORT (8000)
+#   api : FastAPI on 0.0.0.0:$API_PORT (8000), with the website at /
 #   app : Streamlit on 0.0.0.0:$APP_PORT (8501), talking to $API_URL
 #   all : both in one container; the API listens on 127.0.0.1 only (single public port = $APP_PORT)
 # Weights: mount a folder at /app/checkpoints, or set MODEL_URL (https only) to fetch them at start.
