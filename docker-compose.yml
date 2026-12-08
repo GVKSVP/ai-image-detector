@@ -9,7 +9,7 @@ services:
     environment:
       MODE: api
       CHECKPOINT: /app/checkpoints/v2/best.pt
-      # CHECKPOINT: /app/checkpoints/ensemble/v2v3.ens.json   # stage 2 + 3 ensemble (the app's default outside Docker); ~2x the model time
+      # CHECKPOINT: /app/checkpoints/ensemble/v2v3dino.ens.json   # stage 2 + 3 + DINOv3 ensemble (the app's default outside Docker); ~3x the model time
       DEVICE: cpu
       # SCAN: "on"        # whole-image scan + AI map: default auto = on with a GPU, off on a CPU (~8x slower)
       # MODEL_URL: https://huggingface.co/<user>/<model-repo>/resolve/main/best.pt   (needs a writable volume)

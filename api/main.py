@@ -35,19 +35,21 @@ MAX_VIDEO_BYTES = 200 * 1024 * 1024
 FEEDBACK_DIR = Path(os.getenv("FEEDBACK_DIR", "data/raw/feedback/train"))  # a training source (configs/stage3.yaml)
 
 
-ENSEMBLE = Path("checkpoints/ensemble/v2v3.ens.json")  # stage 2 + stage 3, averaged (README: "Which model")
+# best first (README: "Which model"): v2 + v3 + DINOv3, then stage 2 + stage 3, all averaged
+ENSEMBLES = [Path("checkpoints/ensemble/v2v3dino.ens.json"), Path("checkpoints/ensemble/v2v3.ens.json")]
 
 
 def default_checkpoint() -> str:
-    """CHECKPOINT env var, else the v2+v3 ensemble if it and its members are here, else the config's
-    train.checkpoint if trained, else the first model."""
+    """CHECKPOINT env var, else the first ensemble in ENSEMBLES whose spec and members are all here, else
+    the config's train.checkpoint if trained, else the first model."""
     if os.getenv("CHECKPOINT"):
         return os.environ["CHECKPOINT"]
-    try:
-        if ENSEMBLE.exists() and all(Path(m).exists() for m in ensemble_members(ENSEMBLE)):
-            return ENSEMBLE.as_posix()
-    except (ValueError, KeyError) as e:  # unreadable spec: use the single model
-        log.warning("ignoring %s: %r", ENSEMBLE, e)
+    for ens in ENSEMBLES:
+        try:
+            if ens.exists() and all(Path(m).exists() for m in ensemble_members(ens)):
+                return ens.as_posix()
+        except (ValueError, KeyError) as e:  # unreadable spec: try the next one
+            log.warning("ignoring %s: %r", ens, e)
     path = yaml.safe_load(open("configs/config.yaml"))["train"]["checkpoint"]
     return path if Path(path).exists() else "checkpoints/best.pt"
 
