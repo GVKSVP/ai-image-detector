@@ -20,13 +20,12 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Literal
 
-import yaml
 from PIL import Image
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 
 from src.labels import GENERATORS
-from src.model import ensemble_members
+from src.model import default_checkpoint
 from src.predictor import Predictor, describe_error
 
 log = logging.getLogger(__name__)
@@ -34,25 +33,6 @@ MAX_BYTES = 25 * 1024 * 1024
 MAX_BATCH = 16
 MAX_VIDEO_BYTES = 200 * 1024 * 1024
 FEEDBACK_DIR = Path(os.getenv("FEEDBACK_DIR", "data/raw/feedback/train"))  # a training source (configs/stage3.yaml)
-
-
-# best first (README: "Which model"): v2 + v3 + DINOv3, then stage 2 + stage 3, all averaged
-ENSEMBLES = [Path("checkpoints/ensemble/v2v3dino.ens.json"), Path("checkpoints/ensemble/v2v3.ens.json")]
-
-
-def default_checkpoint() -> str:
-    """CHECKPOINT env var, else the first ensemble in ENSEMBLES whose spec and members are all here, else
-    the config's train.checkpoint if trained, else the first model."""
-    if os.getenv("CHECKPOINT"):
-        return os.environ["CHECKPOINT"]
-    for ens in ENSEMBLES:
-        try:
-            if ens.exists() and all(Path(m).exists() for m in ensemble_members(ens)):
-                return ens.as_posix()
-        except (ValueError, KeyError) as e:  # unreadable spec: try the next one
-            log.warning("ignoring %s: %r", ens, e)
-    path = yaml.safe_load(open("configs/config.yaml"))["train"]["checkpoint"]
-    return path if Path(path).exists() else "checkpoints/best.pt"
 
 
 class ResultCache:

@@ -84,6 +84,14 @@ data/raw/own_test/
 
 Folder names are mapped to classes by the rules in `src/labels.py`. An unrecognised name counts as `other_diffusion`, which is an AI class, so a folder called `phone_photos` would be labelled AI. Check `data/generator_mapping.csv` after building the manifest.
 
+**Quick check of any folder** (no manifest needed), with the app's model:
+
+```bash
+python -m src.check_folder data/raw/own_test          # any folder; subfolders are included
+```
+
+It judges every JPEG / PNG / WebP image at the 3 alert levels and prints one line per image, the share called AI / Uncertain per subfolder, and the mistakes. Labels come from the folder names: `real` or `real_*` = real photos; `ai`, `fake`, `generated` or a class name (`midjourney`, `openai`, `flux`, ...) = AI images; anything else is listed without a label. So `own_test/real/phone/` and `own_test/ai/chatgpt/` work. One row per image goes to `<folder>/check_results.csv`. Options: a checkpoint after the folder, `--scan true|false`, `--out file.csv`.
+
 ## 3. Train
 
 Training runs in two stages. Stage 1 uses the four classic datasets. Stage 2 starts from the stage-1 model and adds OpenFake.
@@ -391,6 +399,7 @@ src/benchmark.py        latency of each step
 src/provenance.py       file metadata: EXIF, XMP / IPTC source type, PNG generation parameters, C2PA verification
 src/fingerprints.py     teach a new generator from example images (fingerprint bank)
 src/video.py            video: frame sampling, combining frame scores
+src/check_folder.py     check every image in a folder and summarize (python -m src.check_folder <folder>)
 src/expert.py           second expert: native-resolution noise model and its combination with the main model
 api/main.py             FastAPI backend (also serves the website at /)
 web/index.html          the website: one self-contained page (HTML, CSS, JavaScript)

@@ -133,6 +133,29 @@ def _load_ensemble(path, device):
     return Ensemble([m for m, _ in loaded], norms).to(device).eval(), ck
 
 
+# best first (README: "Which model"): v2 + v3 + DINOv3, then stage 2 + stage 3, all averaged
+ENSEMBLES = [Path("checkpoints/ensemble/v2v3dino.ens.json"), Path("checkpoints/ensemble/v2v3.ens.json")]
+
+
+def default_checkpoint() -> str:
+    """The model the app and tools use: CHECKPOINT env var, else the first ensemble in ENSEMBLES whose spec
+    and members are all here, else the config's train.checkpoint if trained, else the first model."""
+    import logging
+    import os
+
+    import yaml
+    if os.getenv("CHECKPOINT"):
+        return os.environ["CHECKPOINT"]
+    for ens in ENSEMBLES:
+        try:
+            if ens.exists() and all(Path(m).exists() for m in ensemble_members(ens)):
+                return ens.as_posix()
+        except (ValueError, KeyError) as e:  # unreadable spec: try the next one
+            logging.getLogger(__name__).warning("ignoring %s: %r", ens, e)
+    path = yaml.safe_load(open("configs/config.yaml"))["train"]["checkpoint"]
+    return path if Path(path).exists() else "checkpoints/best.pt"
+
+
 def load_detector(ckpt_path, device="cpu"):
     if is_ensemble(ckpt_path):
         return _load_ensemble(ckpt_path, device)
