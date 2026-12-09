@@ -582,10 +582,11 @@ class Predictor:
         return out
 
     @_on_inference_thread
-    def predict_batch(self, raws: list, scan=None, mode=None) -> list:
+    def predict_batch(self, raws: list, scan=None, mode=None, all_modes=False) -> list:
         """Verdicts for several files with batched model passes (no explanation images). A file that
         can't be read gets {"error": message} in its place. An item may also be a decoded PIL image
-        (a video frame): it has no file metadata."""
+        (a video frame): it has no file metadata. With all_modes, each result also has
+        "verdict_by_mode" {level: verdict} for every alert level, from the same model pass."""
         scan = self.use_scan(scan)
         k = SCAN_VIEWS if scan else 1
         calib = self.scan_calib if scan else self.calib
@@ -627,9 +628,14 @@ class Predictor:
                 p_raw = torch.sigmoid(lb_mean).tolist()
             else:
                 p_raw, p, gens = self._scores(lb_mean, lg_mean, calib)
+            base = calib
             calib, used = with_mode(calib, mode)
             for n, i in enumerate(ok):
                 out[i] = self._verdict(p_raw[n], p[n], gens[n], *metas[i].result(), calib)
+                if all_modes:
+                    out[i]["verdict_by_mode"] = {
+                        m: self._verdict(p_raw[n], p[n], gens[n], *metas[i].result(), with_mode(base, m)[0])["verdict"]
+                        for m in MODES}
                 self._custom(out[i], feats[n * k])  # the center crop's features
                 self._mode(out[i], used, calib)
                 out[i]["model"]["scan"] = scan

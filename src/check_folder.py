@@ -53,18 +53,18 @@ def check(folder, ckpt=None, scan=None, out=None):
     for i in range(0, len(paths), BATCH):
         chunk = paths[i:i + BATCH]
         raws = [p.read_bytes() for p in chunk]
-        by_mode = {m: pred.predict_batch(raws, scan=scan, mode=m) for m in MODES}
+        res = pred.predict_batch(raws, scan=scan, mode="balanced", all_modes=True)  # one model pass
         for j, p in enumerate(chunk):
             rel = p.relative_to(folder)
             row = {"file": rel.as_posix(), "group": rel.parent.as_posix() if rel.parent.parts else ".", "label": label_of(rel)}
-            r = by_mode["balanced"][j]
+            r = res[j]
             if "error" in r:
                 row["error"] = r["error"]
             else:
                 row.update(prob_ai=round(r["prob_ai_final"], 4), prob_ai_pixels=round(r["prob_ai"], 4),
                            generator=r["likely_generator"], basis=r["basis"],
                            size=f"{r['image']['width']}x{r['image']['height']}", format=r["image"].get("format"),
-                           **{f"verdict_{m}": by_mode[m][j]["verdict"] for m in MODES})
+                           **{f"verdict_{m}": r["verdict_by_mode"][m] for m in MODES})
             rows.append(row)
         print(f"  {min(i + BATCH, len(paths))}/{len(paths)} ({time.perf_counter() - t0:.0f} s)", flush=True)
 
