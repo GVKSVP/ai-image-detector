@@ -137,6 +137,19 @@ python -m src.calibrate configs/stage3.yaml checkpoints/ensemble/v2v3dino.ens.js
 python -m src.calibrate configs/stage3.yaml checkpoints/ensemble/v2v3dino.ens.json --scan
 ```
 
+### Stage 4: more Midjourney 7 and FLUX.2 (tried, not adopted)
+
+Stage 4 (`configs/stage4.yaml`) fine-tunes the stage-3 model for 3 epochs with extra images of the generators the app missed most: 800 Midjourney 7 images (`wafflefan/felix-midjourney-archive`, CC0) and about 9,000 FLUX.2 images (`FredyRivera-dev/Flux2-Image`, Apache-2.0; `agentlans/FLUX.2-klein-4B-stock-photos`, CC0). `python -m src.download_extra mj7_felix flux2_fredy flux2_stock` fetches them into the OpenFake source (so they are balanced against its real photos) and keeps 15 % of each set apart in `data/raw/weak_test/` as a test-only set. For Midjourney 7 it reads only the needed images out of the archive's 50 GB of tar files (an index of the tar headers, then range requests, each image checked against its SHA-256). `data.folder_weights` in the config samples chosen folders more often inside their source without changing the real/fake balance.
+
+Result, as the third member set v2 + v4 + DINOv3 against the app's v2 + v3 + DINOv3 (same tests):
+
+- held-out images of the new sets: AI caught at the balanced level 60.4 % → 75.7 %;
+- but on OpenFake test's own Midjourney 7 and FLUX.2-klein-9b images, unchanged (75 % → 75 %, 80 % → 81 %): the model learned these particular sources (one Midjourney creator, the same FLUX.2 sets), not the generators in general;
+- real test photos flagged 0.93 % → 0.78 %; AUC on OpenFake test +0.0015, on Reddit −0.002 (all 12 conditions);
+- real videos: AUC 0.972 → 0.971, AI clips caught with ≤ 2 % of real clips flagged 81 % → 78 %.
+
+So the app keeps v2 + v3 + DINOv3. Lesson: new data for a generator helps only if it is varied (many creators and prompts); one archive is not enough.
+
 ### Unattended stage 2
 
 ```bash
@@ -392,6 +405,7 @@ configs/stage1.yaml     stage 1: CIFAKE, GenImage, ArtiFact, Kaggle -> checkpoin
 configs/stage3.yaml     stage 3: more data for the weakest generators, fine-tuned from stage 2 -> checkpoints/v3/
 configs/smoke.yaml      one short epoch to check the pipeline
 src/download_data.py    download the datasets from Hugging Face and extract the images (resumable)
+src/download_extra.py   stage-4 extra Midjourney 7 / FLUX.2 images and the held-out weak_test set
 src/labels.py           generator classes and folder-name -> class rules
 src/build_manifest.py   scan data/raw/ into one CSV manifest
 src/data.py             dataset, image decoding (open_rgb), balanced sampler

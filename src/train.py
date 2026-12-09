@@ -30,7 +30,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from src.augment import MatchJpeg
-from src.data import ManifestDataset, balanced_sampler, build_transforms, real_jpeg_qualities
+from src.data import ManifestDataset, balanced_sampler, build_transforms, real_jpeg_qualities, sample_weights
 from src.labels import GENERATORS, IGNORE
 from src.model import Detector, load_weights
 
@@ -83,15 +83,9 @@ def evaluate(model, loader, device):
     return evaluate_many([model], loader, device)[0]
 
 
-def sampling_weights(df, source_weights):
-    """Per-row sampling weight of balanced_sampler: each source its share, real/fake balanced inside it."""
-    size = df.groupby(["source", "binary"])["path"].transform("size")
-    return df.source.map(lambda s: source_weights.get(s, 1.0)).astype(float) / size
-
-
-def generator_class_weights(df, source_weights, power):
+def generator_class_weights(df, source_weights, power, folder_weights=None):
     """(1 / share of each generator class in the sampled batches) ** power, mean 1 over the classes present."""
-    w = sampling_weights(df, source_weights)
+    w = sample_weights(df, source_weights, folder_weights)
     known = df.generator != IGNORE
     share = w[known].groupby(df.generator[known]).sum()
     n = np.array([share.get(i, 0.0) for i in range(len(GENERATORS))])
@@ -151,7 +145,7 @@ def main(cfg_path="configs/config.yaml", resume=False, init_from=None):
     train_loader = DataLoader(
         ManifestDataset(train_df, build_transforms(size, mean, std, True, tc["robust_aug_prob"]),
                         match_jpeg=train_match),
-        batch_size=tc["batch_size"], sampler=balanced_sampler(train_df, dc["source_weights"], n_samples),
+        batch_size=tc["batch_size"], sampler=balanced_sampler(train_df, dc["source_weights"], n_samples, dc.get("folder_weights")),
         num_workers=tc["num_workers"], pin_memory=True, drop_last=True, persistent_workers=tc["num_workers"] > 0)
     val_loader = DataLoader(ManifestDataset(val_df, build_transforms(size, mean, std, False), match_jpeg=val_match),
                             batch_size=tc["batch_size"] * 2, num_workers=tc.get("val_workers", tc["num_workers"]),
@@ -164,7 +158,7 @@ def main(cfg_path="configs/config.yaml", resume=False, init_from=None):
     scaler = torch.amp.GradScaler(enabled=device == "cuda")
     gen_w = None
     if recipe["gen_class_balance"]:
-        cw = generator_class_weights(train_df, dc["source_weights"], recipe["gen_class_balance"])
+        cw = generator_class_weights(train_df, dc["source_weights"], recipe["gen_class_balance"], dc.get("folder_weights"))
         print("generator loss class weights:", {g: round(float(v), 2) for g, v in zip(GENERATORS, cw)})
         gen_w = torch.tensor(cw, dtype=torch.float32, device=device)
     bce, ce = nn.BCEWithLogitsLoss(), nn.CrossEntropyLoss(weight=gen_w, ignore_index=IGNORE, label_smoothing=0.05)

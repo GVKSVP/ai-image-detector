@@ -1,0 +1,211 @@
+"""Stage 4 data: single image files (not parquet shards) for the generators the app still misses most.
+
+python -m src.download_extra                 # all sets below
+python -m src.download_extra mj7_felix       # just one
+
+Sets (all fake-only; written into data/raw/openfake/train/<folder>/ so the sampler balances them against
+that source's real photos and MatchJpeg uses its JPEG qualities, the same rule as stage 3):
+  mj7_felix     wafflefan/felix-midjourney-archive (CC0): the 800 images with model_version 7, cut out of
+                its 44 WebDataset tar parts with HTTP range requests (an index of the tars is built once by
+                reading only the 512-byte headers), checked against the archive's SHA-256. One creator's
+                work, so its style is narrow.        -> folder midjourney-7
+  flux2_fredy   FredyRivera-dev/Flux2-Image (Apache-2.0): 1024 px PNGs, 4 per prompt; one per prompt, up to
+                FLUX2_FREDY_N (default 4000) prompts. The FLUX.2 variant is not stated by its author.
+                                                     -> folder flux.2-unstated
+  flux2_stock   agentlans/FLUX.2-klein-4B-stock-photos (CC0): ~5,290 photo-like JPEGs.
+                                                     -> folder flux.2-klein-4b-stock
+
+HOLDOUT_PCT (15) % of each set, chosen by a hash of the file name, goes to data/raw/weak_test/test/<folder>/
+instead: test only, so the gain on these generators can be measured on images the model never trained on.
+Resume: files already on disk with the right size are skipped. Bytes are written as stored (never re-encoded).
+"""
+import csv
+import hashlib
+import io
+import os
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import requests
+
+RAW = Path("data/raw")
+META = RAW / "_meta"
+HOLDOUT_PCT = int(os.environ.get("HOLDOUT_PCT", "15"))
+HF = "https://huggingface.co/datasets/{repo}/resolve/main/{path}"
+FELIX = "wafflefan/felix-midjourney-archive"
+SESSION = requests.Session()
+
+
+def held_out(name: str) -> bool:
+    return int(hashlib.md5(name.encode()).hexdigest(), 16) % 100 < HOLDOUT_PCT
+
+
+def dest(folder: str, fname: str) -> Path:
+    if held_out(fname):
+        return RAW / "weak_test" / "test" / folder / fname
+    return RAW / "openfake" / "train" / folder / fname
+
+
+def get(url: str, rng=None, tries=6) -> bytes:
+    for t in range(tries):
+        try:
+            r = SESSION.get(url, headers={"Range": f"bytes={rng[0]}-{rng[1]}"} if rng else {}, timeout=120)
+            if r.status_code in (200, 206):
+                return r.content
+            err = RuntimeError(f"HTTP {r.status_code} for {url}")
+        except requests.RequestException as e:
+            err = e
+        time.sleep(2 + 4 * t)
+    raise err
+
+
+def save(path: Path, data: bytes, size=None, sha256=None) -> bool:
+    if size is not None and len(data) != size:
+        print(f"[bad size] {path.name}: {len(data)} != {size}")
+        return False
+    if sha256 and hashlib.sha256(data).hexdigest() != sha256:
+        print(f"[bad sha256] {path.name}")
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".part")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+    return True
+
+
+def run_jobs(jobs, workers=8):
+    """jobs: (path, size, fn) with fn() -> bytes or (bytes, sha256). Skips files already on disk."""
+    todo = [j for j in jobs if not (j[0].exists() and (j[1] is None or j[0].stat().st_size == j[1]))]
+    print(f"{len(jobs) - len(todo)} on disk, {len(todo)} to fetch")
+    ok = bad = 0
+
+    def one(j):
+        path, size, fn = j
+        out = fn()
+        data, sha = out if isinstance(out, tuple) else (out, None)
+        return save(path, data, size, sha)
+
+    with ThreadPoolExecutor(workers) as ex:
+        for i, good in enumerate(ex.map(one, todo), 1):
+            ok += good
+            bad += not good
+            if i % 200 == 0:
+                print(f"  {i}/{len(todo)}", flush=True)
+    print(f"done: {ok} saved, {bad} failed")
+    return bad
+
+
+# ---------------- mj7_felix ----------------
+def cdn(url: str) -> str:
+    """The signed CDN address the Hub redirects to: range reads there are ~2x faster and not rate-limited."""
+    r = SESSION.head(url, allow_redirects=False, timeout=60)
+    return r.headers.get("location") or url
+
+
+def _tar_headers(part: int):
+    hub = HF.format(repo=FELIX, path=f"data/shard-{part:05d}.tar")
+    url = [cdn(hub)]
+
+    def read(a, b):  # a signed address expires: fetch a fresh one when reads start failing
+        try:
+            return get(url[0], (a, b), tries=2)
+        except Exception:
+            url[0] = cdn(hub)
+            return get(url[0], (a, b))
+
+    off, out = 0, []
+    while True:
+        h = read(off, off + 511)
+        if len(h) < 512 or h[:1] == b"\0":
+            print(f"  part {part}: {len(out)} members", flush=True)
+            return out
+        name = h[:100].split(b"\0")[0].decode()
+        size = int(h[124:136].split(b"\0")[0].strip() or b"0", 8)
+        if h[156:157] == b"L":  # GNU long name: the name is the data, the real header follows
+            name = read(off + 512, off + 512 + size - 1).split(b"\0")[0].decode()
+            off += 512 + (size + 511) // 512 * 512
+            h = read(off, off + 511)
+            size = int(h[124:136].split(b"\0")[0].strip() or b"0", 8)
+        out.append((name, part, off + 512, size))
+        off += 512 + (size + 511) // 512 * 512
+
+
+def felix_index() -> list:
+    """name, part, data offset, size of every tar member (built once, ~15 min of 512-byte requests)."""
+    path = META / "felix_tar_index.csv"
+    if not path.exists():
+        rows = []
+        with ThreadPoolExecutor(22) as ex:
+            for r in ex.map(_tar_headers, range(44)):
+                rows += r
+                print(f"  indexed {len(rows)} members", flush=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", newline="") as f:
+            csv.writer(f).writerows([("name", "part", "offset", "size")] + rows)
+    with open(path, newline="") as f:
+        return [(r["name"], int(r["part"]), int(r["offset"]), int(r["size"])) for r in csv.DictReader(f)]
+
+
+def mj7_felix():
+    import pandas as pd
+    meta = META / "felix_metadata.parquet"
+    if not meta.exists():
+        save(meta, get(HF.format(repo=FELIX, path="metadata.parquet")))
+    m = pd.read_parquet(meta)
+    v7 = m[m.model_version.astype(str) == "7"]
+    want = {r.image_id: r for r in v7.itertuples()}
+    print(f"mj7_felix: {len(want)} Midjourney 7 images")
+    jobs = []
+    for name, part, off, size in felix_index():
+        stem, ext = name.rsplit(".", 1)
+        if stem in want and ext.lower() in ("png", "jpg", "jpeg", "webp"):
+            r = want[stem]
+            url = HF.format(repo=FELIX, path=f"data/shard-{part:05d}.tar")
+            jobs.append((dest("midjourney-7", name), size,
+                         lambda u=url, a=off, s=size, h=r.sha256: (get(cdn(u), (a, a + s - 1)), h)))
+    print(f"found {len(jobs)} of {len(want)} in the tars")
+    return run_jobs(jobs)
+
+
+# ---------------- HF file sets ----------------
+def siblings(repo: str):
+    j = SESSION.get(f"https://huggingface.co/api/datasets/{repo}?blobs=true", timeout=120).json()
+    return {s["rfilename"]: s for s in j["siblings"]}
+
+
+def file_job(repo, folder, s):
+    sha = (s.get("lfs") or {}).get("sha256")
+    url = HF.format(repo=repo, path=s["rfilename"])
+    return (dest(folder, Path(s["rfilename"]).name), s.get("size"), lambda: (get(url), sha))
+
+
+def flux2_fredy():
+    repo = "FredyRivera-dev/Flux2-Image"
+    files = siblings(repo)
+    by_name = {Path(p).name: s for p, s in files.items() if p.startswith("images_")}
+    rows = list(csv.DictReader(io.StringIO(get(HF.format(repo=repo, path="data.csv")).decode("utf-8"))))
+    rows = [r for r in rows if r.get("image_1") in by_name]
+    rows.sort(key=lambda r: hashlib.md5(r["prompt"].encode()).hexdigest())  # a fixed, prompt-independent pick
+    n = int(os.environ.get("FLUX2_FREDY_N", "4000"))
+    print(f"flux2_fredy: {len(rows)} prompts, taking {min(n, len(rows))} (one image each)")
+    return run_jobs([file_job(repo, "flux.2-unstated", by_name[r["image_1"]]) for r in rows[:n]])
+
+
+def flux2_stock():
+    repo = "agentlans/FLUX.2-klein-4B-stock-photos"
+    files = [s for p, s in siblings(repo).items() if p.startswith("data/") and p.lower().endswith((".jpg", ".png", ".webp"))]
+    print(f"flux2_stock: {len(files)} images")
+    return run_jobs([file_job(repo, "flux.2-klein-4b-stock", s) for s in files])
+
+
+SETS = {"mj7_felix": mj7_felix, "flux2_fredy": flux2_fredy, "flux2_stock": flux2_stock}
+
+if __name__ == "__main__":
+    names = sys.argv[1:] or list(SETS)
+    unknown = [n for n in names if n not in SETS]
+    if unknown:
+        sys.exit(f"unknown set(s) {unknown}; choose from {list(SETS)}")
+    failed = sum(SETS[n]() for n in names)
+    sys.exit(1 if failed else 0)

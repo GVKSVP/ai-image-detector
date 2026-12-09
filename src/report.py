@@ -26,6 +26,7 @@ SOURCE_NOTES = {
     "kaggle": "Kaggle AI vs Human",
     "openfake_test": "OpenFake test: generators NOT seen in training",
     "openfake_reddit": "OpenFake Reddit: in the wild",
+    "weak_test": "held-out part of the stage-4 sets (Midjourney 7, FLUX.2): AI only, same sources as training",
     "own_test": "own images",
 }
 FEW = 30          # folders with fewer images are flagged
@@ -84,7 +85,7 @@ def cond_sorted(conds):
 
 
 def source_order(srcs):
-    pref = ["cifake", "artifact", "genimage", "kaggle", "openfake_test", "openfake_reddit", "own_test"]
+    pref = ["cifake", "artifact", "genimage", "kaggle", "openfake_test", "openfake_reddit", "weak_test", "own_test"]
     return sorted(set(srcs), key=lambda s: (pref.index(s) if s in pref else 99, s))
 
 

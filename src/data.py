@@ -1,4 +1,6 @@
 """Dataset + transforms reading from the manifest CSV."""
+from pathlib import Path
+
 import pandas as pd
 import torch
 from PIL import Image
@@ -114,8 +116,18 @@ def real_jpeg_qualities(df: pd.DataFrame, max_files=1000, seed=0) -> dict:
     return out
 
 
-def balanced_sampler(df: pd.DataFrame, source_weights: dict, num_samples: int):
-    """Each source gets its configured share, and inside a source real/fake are balanced."""
-    group = df.groupby(["source", "binary"]).size()
-    w = df.apply(lambda r: source_weights.get(r.source, 1.0) / group[(r.source, r.binary)], axis=1)
+def sample_weights(df: pd.DataFrame, source_weights: dict, folder_weights: dict | None = None) -> pd.Series:
+    """Each source gets its configured share, and inside a source real/fake are balanced.
+    folder_weights {folder name: factor} makes images in those folders that many times likelier to be drawn
+    than the rest of their (source, real/fake) group; the group's total share stays the same."""
+    factor = pd.Series(1.0, index=df.index)
+    if folder_weights:
+        factor = df.path.map(lambda p: folder_weights.get(Path(p).parent.name, 1.0)).astype(float)
+    keys = [df.source, df.binary]
+    share = df.source.map(lambda s: source_weights.get(s, 1.0)).astype(float)
+    return share * factor / factor.groupby(keys).transform("sum")
+
+
+def balanced_sampler(df: pd.DataFrame, source_weights: dict, num_samples: int, folder_weights: dict | None = None):
+    w = sample_weights(df, source_weights, folder_weights)
     return WeightedRandomSampler(torch.tensor(w.values, dtype=torch.double), num_samples, replacement=True)
