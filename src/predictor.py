@@ -524,23 +524,29 @@ class Predictor:
             img = open_rgb(io.BytesIO(raw))  # same decoding as training (fast path for huge JPEGs)
         times["decode"] = _ms(t0)
         t = time.perf_counter()
-        if explain:  # the corrupted copies first: the model pass waits for them, the spectrum can finish later
-            bad_jobs = [self.pool.submit(TEST_CONDITIONS[c], img) for c in STABILITY_CONDITIONS]
-            spec_job = self.pool.submit(_timed, lambda: encode_image(spectrum(img), image_format))
         use_expert = scan and self.expert is not None
+        if explain:
+            # each corrupted copy (survival test) is made and cut into its views in its own pool job, so
+            # that CPU work runs while the GPU scores the image itself (before: all views first, then
+            # one model pass; the copies' views were ~40-90 ms the GPU waited for)
+            def bad_inputs(c):
+                b = TEST_CONDITIONS[c](img)
+                return b, self._inputs(b, scan)  # serial inside a pool job (never nest pool jobs)
+            bad_jobs = [self.pool.submit(bad_inputs, c) for c in STABILITY_CONDITIONS]
+            spec_job = self.pool.submit(_timed, lambda: encode_image(spectrum(img), image_format))
         if use_expert:  # the expert's crops, prepared in the pool while the main inputs are made
             imgs_job = [self.pool.submit(self._expert_inputs, img)]
         view = self.view(img)
-        xs = self._inputs(img, scan, parallel=True)
-        bad = [j.result() for j in bad_jobs] if explain else []
-        if use_expert:
-            imgs_job += [self.pool.submit(self._expert_inputs, b) for b in bad]
-        for b in bad:  # each corrupted copy's views, also spread over the pool (same pixels as before)
-            xs += self._inputs(b, scan, parallel=True)
-        x = torch.stack(xs)
+        x = torch.stack(self._inputs(img, scan, parallel=True))
         times["prepare"] = _ms(t)
         t = time.perf_counter()
         lb, lg, cam, feats = self._forward(x, cam=explain)  # image 0 = the center crop (Grad-CAM, fingerprint)
+        if explain:  # then the corrupted copies (their views were made meanwhile), in a second pass
+            bad = [j.result() for j in bad_jobs]
+            if use_expert:
+                imgs_job += [self.pool.submit(self._expert_inputs, b) for b, _ in bad]
+            lb2, lg2, _, _ = self._forward(torch.stack([v for _, xs in bad for v in xs]))
+            lb, lg = torch.cat([lb, lb2]), torch.cat([lg, lg2])
         tiles = torch.sigmoid(lb[2:SCAN_VIEWS] / (self.calib or {}).get("binary_temperature", 1.0)).tolist() if scan else None
         lb, lg = lb.view(-1, k).mean(1), lg.view(-1, k, lg.shape[-1]).mean(1)  # mean logit per image
         if use_expert:

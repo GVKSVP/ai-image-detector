@@ -284,19 +284,28 @@ async function pump() {
   const left = state.queue.length;
   note(`Analyzing ${item.name}…${left > 1 ? ` (${left - 1} more waiting)` : ""}`);
   const q = new URLSearchParams({ mode: state.mode, scan: state.scan });
-  let url;
-  if (item.video) { q.set("n_frames", 16); url = "/analyze/video?" + q; }
-  else { q.set("explain", "true"); q.set("image_format", "jpeg"); url = "/analyze?" + q; }
-  const fd = new FormData(); fd.append("file", item.file, item.name);
+  // images: the verdict first (one quick model pass), then the explanations (heatmap, AI map, spectrum,
+  // survival test) in a second request; the server gives the same verdict both times
+  const urls = item.video ? ["/analyze/video?" + new URLSearchParams({ ...Object.fromEntries(q), n_frames: 16 })]
+    : ["/analyze?" + new URLSearchParams({ ...Object.fromEntries(q), explain: "false" }),
+       "/analyze?" + new URLSearchParams({ ...Object.fromEntries(q), explain: "true", image_format: "jpeg" })];
   const t0 = performance.now();
   try {
-    const r = await fetch(url, { method: "POST", body: fd });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(typeof body.detail === "string" ? body.detail : `Server error ${r.status}`);
-    body._ms = performance.now() - t0;
-    item.results[k] = body;
+    for (const [n, url] of urls.entries()) {
+      const fd = new FormData(); fd.append("file", item.file, item.name);
+      const r = await fetch(url, { method: "POST", body: fd });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(typeof body.detail === "string" ? body.detail : `Server error ${r.status}`);
+      const first = item.results[k];
+      body._ms = first ? first._ms : performance.now() - t0;  // time to the verdict
+      if (first) body._explain_ms = performance.now() - t0;
+      body._partial = n < urls.length - 1;
+      item.results[k] = body;
+      if (body._partial) { renderHist(); if (item.id === state.sel) render(); }
+    }
   } catch (e) {
-    item.errors[k] = e.message === "Failed to fetch" ? "The model server is not reachable. Is start_app.bat still running?" : e.message;
+    if (item.results[k]) item.results[k]._partial = false;  // keep the verdict; only the explanations failed
+    else item.errors[k] = e.message === "Failed to fetch" ? "The model server is not reachable. Is start_app.bat still running?" : e.message;
   }
   state.busy = false;
   renderHist();
@@ -363,7 +372,8 @@ function verdictCard(r, it) {
       el("div", { class: "glabels" }, el("span", {}, "Real"), el("span", {}, "Chance it is AI-generated"), el("span", {}, "AI"))),
     el("div", { class: "basis" }, el("span", { class: "pill" }, `Alert level: ${mode}`), el("span", { class: "pill" }, basis),
       r.pixel_verdict && r.pixel_verdict !== r.verdict ? el("span", { class: "pill" }, `Pixels alone: ${r.pixel_verdict} (${pct(r.prob_ai)})`) : null),
-    el("div", { class: "timing" }, `${r.cached ? "from cache · " : ""}${Math.round(r._ms)} ms in total` +
+    el("div", { class: "timing" }, `${r.cached ? "from cache · " : ""}verdict in ${Math.round(r._ms)} ms` +
+      (r._partial ? " · explanations loading…" : r._explain_ms ? ` · explanations in ${Math.round(r._explain_ms)} ms` : "") +
       (r.image ? ` · ${r.image.width}×${r.image.height}${r.image.format ? " " + r.image.format : ""}${r.image.jpeg_quality ? " q" + r.image.jpeg_quality : ""}` : "")));
 }
 
