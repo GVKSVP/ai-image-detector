@@ -1,0 +1,62 @@
+# Stage 5: the stage-4 data + real photos against false alarms on real close-ups (DOCCI: centered pets, signs,
+# single objects were called AI): pets, phone photos of objects (VizWiz), photos with text (TextVQA), sampled more
+# often within OpenFake's reals (folder_weights). Fine-tunes v3; tested as an ensemble member (v2 + v5 + DINOv3)
+# against the app's (v2 + v3 + DINOv3). real_test = their held-out 15 % (test only).
+# Data:      python -m src.download_extra real_pets real_vizwiz real_textvqa
+#            python -m src.build_manifest configs/stage5.yaml
+# Train:     python -m src.train configs/stage5.yaml --init-from checkpoints/v3/best.pt
+# Resume:    python -m src.train configs/stage5.yaml --resume
+
+# ---- Data: point these at where you extracted each dataset (leave "" to skip) ----
+data:
+  # Filled by `python -m src.download_data`  ->  <source>/<split>/<real|fake|generator>/
+  cifake: "data/raw/cifake"            # CIFAKE (full, 120k, 32x32)
+  genimage: "data/raw/genimage"        # Tiny-GenImage (35k, 8 generators)
+  artifact: "data/raw/artifact"        # ArtiFact subset (100k)
+  kaggle: "data/raw/kaggle"            # Kaggle "AI vs Human generated" (80k)
+  openfake: "data/raw/openfake"        # OpenFake core/train 34 of 608 shards + the stage-3 Rapidata / CommunityForensics fakes
+  openfake_test: "data/raw/openfake_test"      # OpenFake core/test: held-out generators (test only)
+  openfake_reddit: "data/raw/openfake_reddit"  # OpenFake reddit/test: in-the-wild images (test only)
+  weak_test: "data/raw/weak_test"      # held-out 15% of the stage-4 sets (test only, AI images only)
+  real_test: "data/raw/real_test"      # held-out 15% of the stage-5 real photos (test only, real only)
+  feedback: "data/raw/feedback"        # images corrected in the app ("Wrong?" buttons): feedback/train/<real|generator>/
+  own_test: "data/raw/own_test"        # YOUR images: own_test/{real,midjourney,dalle,stable_diffusion,...}/
+  manifest: "data/manifest_v5.csv"    # the earlier manifests stay as they were
+  val_percent: 5                       # used where a dataset has no val split
+  # Sampling weight per source (CIFAKE is 32x32 so weighted low; OpenFake has the modern generators, so high)
+  source_weights: {cifake: 0.3, genimage: 1.0, artifact: 1.0, kaggle: 1.0, openfake: 2.0, feedback: 1.0}
+  # Folders drawn this many times more often than the rest of their source's fakes (the source's share and its
+  # real/fake balance stay the same). Midjourney 7 has only ~680 training images; Recraft / Ideogram had few
+  # unique images in stage 3; all are among the ensemble's weakest generators on OpenFake test.
+  # The stage-5 real folders (~37k train images among OpenFake's reals) are drawn 2x as often as LAION / Pexels.
+  folder_weights: {midjourney-7: 5.0, flux.2-unstated: 1.5, flux.2-klein-4b-stock: 1.5,
+                   recraft-v3-24-7-25: 3.0, recraft-v2: 3.0, ideogram: 3.0, ideogram-3.0: 3.0,
+                   IdeogramV1: 3.0, IdeogramV2: 3.0,
+                   real_pets: 2.0, real_vizwiz: 2.0, real_textvqa: 2.0}
+
+# ---- Model ----
+model:
+  backbone: "vit_base_patch16_clip_224.openai"   # or "efficientnet_b3" / "convnext_small"
+  pretrained: true
+  dropout: 0.2
+  drop_path: 0.1              # stochastic depth while training (regularization; off at inference)
+
+# ---- Training (tuned for an 8 GB GPU) ----
+train:
+  image_size: 224
+  batch_size: 32
+  epochs: 3                   # fine-tune: starts from the stage-3 model, which already knows the old data
+  lr_backbone: 1.0e-5
+  lr_heads: 1.0e-3
+  weight_decay: 0.05
+  no_decay_norm_bias: true    # no weight decay on biases / norm layers / position embedding / class token
+  ema_decay: 0.999            # also keep a moving average of the weights; the better of raw/EMA is saved
+  gen_class_balance: 0.5      # generator loss weights = (1/class share)^0.5: rare generators (Imagen, DALL-E) count more
+  gen_loss_weight: 0.5        # weight of the "which generator" loss vs the real/fake loss
+  robust_aug_prob: 0.7        # chance of resize / blur / noise / sharpen + JPEG / WebP re-save per training image
+  match_png_jpeg: true        # JPEG-compress PNG/WebP fakes like each source's real photos (format shortcut)
+  num_workers: 4
+  val_workers: 2              # validation loader workers: 4 more at each epoch end nearly hit Windows' memory limit
+  steps_per_epoch: 4000       # sampled steps per epoch (dataset is too big to sweep fully)
+  checkpoint: "checkpoints/v5/best.pt"
+  last_checkpoint: "checkpoints/v5/last.pt"   # full state saved every epoch, used by --resume

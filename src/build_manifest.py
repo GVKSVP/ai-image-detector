@@ -104,7 +104,7 @@ def main(cfg_path="configs/config.yaml"):
     rows = []
     # feedback: images the app's users corrected ("Wrong?" buttons), saved by api/main.py /feedback
     for name in ("cifake", "genimage", "artifact", "kaggle", "openfake", "openfake_test", "openfake_reddit", "weak_test",
-                 "own_test", "feedback"):
+                 "real_test", "own_test", "feedback"):
         root = Path(cfg.get(name) or "")
         if not cfg.get(name) or not root.exists() or not any(root.iterdir()):
             print(f"[skip] {name}: {root} not found / empty")

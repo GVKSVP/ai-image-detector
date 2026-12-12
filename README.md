@@ -150,6 +150,22 @@ Result, as the third member set v2 + v4 + DINOv3 against the app's v2 + v3 + DIN
 
 So the app keeps v2 + v3 + DINOv3. Lesson: new data for a generator helps only if it is varied (many creators and prompts); one archive is not enough.
 
+### Stage 5: real photos with text and phone snapshots (tried, not adopted)
+
+The app's worst false alarms are real close-ups: on DOCCI (recent phone photos, test only) it calls 3.15 % AI at the balanced level, mostly centered single subjects, signs and big text. Stage 5 (`configs/stage5.yaml`) fine-tunes the stage-3 model for 3 epochs with about 35,000 extra real photos: pets (`timm/oxford-iiit-pet`, CC-BY-SA-4.0), phone photos of single objects (`lmms-lab/VizWiz-VQA`, CC-BY-4.0) and photos containing text (`lmms-lab/textvqa`, Open Images, CC-BY). `python -m src.download_extra real_pets real_vizwiz real_textvqa` writes them into the OpenFake source as reals and keeps 15 % apart in `data/raw/real_test/` (test only). They are drawn twice as often as the other reals (`folder_weights`).
+
+Result, v2 + v5 + DINOv3 against the app's v2 + v3 + DINOv3 (same tests; real photos called AI at the balanced level):
+
+| Real photos | App | With stage 5 |
+|---|---|---|
+| held-out new photos with text (TextVQA) | 1.28 % | 0.49 % |
+| held-out phone snapshots (VizWiz) | 1.38 % | 0.05 % |
+| DOCCI (independent) | 3.15 % | 2.89 % |
+| ImageNet (independent) | 0.17 % | 0.23 % |
+| Reddit (independent) | 0.77 % | 0.97 % |
+
+Mixed test (OpenFake test + Reddit): real photos flagged 0.93 % → 0.93 %, AI caught 69.5 % → 70.7 %; robustness AUC within 0.005 in all 48 cells; real videos AUC 0.972 → 0.974. So the new photos of the same kind were learned, but the independent false alarms did not drop (DOCCI −6 photos of 2,285; ImageNet and Reddit +3 each). The rule set before the run asked for DOCCI clearly lower with ImageNet and Reddit not worse, so the app keeps v2 + v3 + DINOv3. As in stage 4: data from one or two sources teaches those sources; DOCCI's style (2048 × 1536 phone photos at JPEG 75) is not covered by them.
+
 ### Unattended stage 2
 
 ```bash
@@ -405,7 +421,7 @@ configs/stage1.yaml     stage 1: CIFAKE, GenImage, ArtiFact, Kaggle -> checkpoin
 configs/stage3.yaml     stage 3: more data for the weakest generators, fine-tuned from stage 2 -> checkpoints/v3/
 configs/smoke.yaml      one short epoch to check the pipeline
 src/download_data.py    download the datasets from Hugging Face and extract the images (resumable)
-src/download_extra.py   stage-4 extra Midjourney 7 / FLUX.2 images and the held-out weak_test set
+src/download_extra.py   stage-4 extra Midjourney 7 / FLUX.2 images (held-out weak_test) and stage-5 real photos (held-out real_test)
 src/labels.py           generator classes and folder-name -> class rules
 src/build_manifest.py   scan data/raw/ into one CSV manifest
 src/data.py             dataset, image decoding (open_rgb), balanced sampler

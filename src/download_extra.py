@@ -1,9 +1,10 @@
 """Stage 4 data: single image files (not parquet shards) for the generators the app still misses most.
 
-python -m src.download_extra                 # all sets below
+python -m src.download_extra                 # the three stage-4 sets
 python -m src.download_extra mj7_felix       # just one
+python -m src.download_extra real_pets real_vizwiz real_textvqa   # stage 5: real photos (see REAL_SETS below)
 
-Sets (all fake-only; written into data/raw/openfake/train/<folder>/ so the sampler balances them against
+Stage-4 sets (all fake-only; written into data/raw/openfake/train/<folder>/ so the sampler balances them against
 that source's real photos and MatchJpeg uses its JPEG qualities, the same rule as stage 3):
   mj7_felix     wafflefan/felix-midjourney-archive (CC0): the 800 images with model_version 7, cut out of
                 its 44 WebDataset tar parts with HTTP range requests (an index of the tars is built once by
@@ -200,10 +201,76 @@ def flux2_stock():
     return run_jobs([file_job(repo, "flux.2-klein-4b-stock", s) for s in files])
 
 
-SETS = {"mj7_felix": mj7_felix, "flux2_fredy": flux2_fredy, "flux2_stock": flux2_stock}
+# ---------------- stage 5: real photos (parquet shards) ----------------
+# Against false alarms on real close-ups (DOCCI: centered pets, signs, single objects were called AI). Written
+# into data/raw/openfake/train/real_<set>/ (balanced against that source's fakes, like its LAION / Pexels reals);
+# HOLDOUT_PCT % go to data/raw/real_test/test/real_<set>/ (test only). Files are named by a hash of their bytes,
+# so the same photo asked about in several rows is saved once. All are JPEG as stored (q ~94-96, like the reals
+# already in training), never re-encoded.
+REAL_SETS = {
+    "real_pets": ("timm/oxford-iiit-pet", ("data/train-", "data/test-")),      # CC-BY-SA-4.0, pet close-ups
+    "real_vizwiz": ("lmms-lab/VizWiz-VQA", ("data/val-", "data/test-")),      # CC-BY-4.0, phone photos of objects
+    "real_textvqa": ("lmms-lab/textvqa", ("data/train-",)),                   # CC-BY, Open Images photos with text
+}
+
+
+def real_dest(folder: str, fname: str) -> Path:
+    if held_out(fname):
+        return RAW / "real_test" / "test" / folder / fname
+    return RAW / "openfake" / "train" / folder / fname
+
+
+def real_set(folder: str):
+    import pyarrow.parquet as pq
+    from PIL import Image
+
+    from src.download_data import fast_download
+
+    repo, prefixes = REAL_SETS[folder]
+    sib = siblings(repo)
+    files = sorted(p for p in sib if p.endswith(".parquet") and p.startswith(prefixes))
+    print(f"{folder}: {len(files)} parquet files from {repo}")
+    tmp = Path(os.environ.get("DOWNLOAD_TMP", "data/_tmp")) / "real_sets"
+    saved = 0
+    for fn in files:
+        mark = META / "real_sets" / (repo.replace("/", "__") + "__" + Path(fn).name + ".done")
+        if mark.exists():
+            continue
+        local = fast_download(repo, fn, tmp / Path(fn).name, (sib[fn].get("lfs") or {}).get("sha256"))
+        n_new = n_rows = 0
+        pf = pq.ParquetFile(local)
+        for i in range(pf.num_row_groups):
+            for d in pf.read_row_group(i, columns=["image"]).column("image").to_pylist():
+                n_rows += 1
+                b = d.get("bytes") if isinstance(d, dict) else d
+                if not b:
+                    continue
+                try:
+                    fmt = Image.open(io.BytesIO(b)).format
+                except Exception:
+                    continue
+                ext = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}.get(fmt)
+                if not ext:
+                    continue
+                path = real_dest(folder, f"{folder}_{hashlib.sha1(b).hexdigest()[:16]}.{ext}")
+                if not path.exists():
+                    save(path, b)
+                    n_new += 1
+        del pf
+        local.unlink()
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.write_text("done")
+        saved += n_new
+        print(f"  {fn}: {n_rows} rows, {n_new} new images", flush=True)
+    print(f"done: {saved} saved")
+    return 0
+
+
+SETS = {"mj7_felix": mj7_felix, "flux2_fredy": flux2_fredy, "flux2_stock": flux2_stock,
+        **{k: (lambda k=k: real_set(k)) for k in REAL_SETS}}
 
 if __name__ == "__main__":
-    names = sys.argv[1:] or list(SETS)
+    names = sys.argv[1:] or ["mj7_felix", "flux2_fredy", "flux2_stock"]
     unknown = [n for n in names if n not in SETS]
     if unknown:
         sys.exit(f"unknown set(s) {unknown}; choose from {list(SETS)}")
