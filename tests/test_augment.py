@@ -6,7 +6,7 @@ import unittest
 from PIL import Image
 
 from src.augment import (ALL_CONDITIONS, SHARING_CONDITIONS, MatchJpeg, RandomCorruption, TEST_CONDITIONS, jpeg,
-                         jpeg_quality, screenshot)
+                         jpeg_quality, screenshot, wild_share, apply_condition)
 
 
 def photo(size=(96, 64)):
@@ -59,6 +59,27 @@ class TestSharingConditions(unittest.TestCase):
         self.assertEqual(out.getpixel((1, out.height // 2)), (245, 245, 245))  # margin
         tall = screenshot(photo((300, 3000)), 1080)            # very tall images are fitted to 1.7x the width
         self.assertLess(tall.height, 1.7 * 1080 * 1.3)
+
+
+class TestWildShare(unittest.TestCase):
+    def test_repeatable_per_key_and_varied_across_keys(self):
+        img = photo((1400, 900))
+        a, b = wild_share(img, "x/1.png"), wild_share(img, "x/1.png")
+        self.assertEqual(a.tobytes(), b.tobytes())  # same file, same history (the val set is fixed)
+        sizes = {wild_share(img, f"x/{k}.png").size for k in range(40)}
+        self.assertGreater(len(sizes), 3)  # different files get different histories
+        for k in range(40):
+            out = wild_share(img, f"x/{k}.png")
+            self.assertEqual(out.mode, "RGB")
+            self.assertLessEqual(max(out.size), 1.2 * 1400)  # never upscaled (screenshot frames add a little)
+
+    def test_small_images_and_apply_condition(self):
+        for size in ((32, 32), (200, 150)):
+            self.assertEqual(wild_share(photo(size), "s.png").mode, "RGB")
+        img = photo()
+        self.assertEqual(apply_condition(img, "wild", "k").tobytes(), wild_share(img, "k").tobytes())
+        self.assertEqual(apply_condition(img, "jpeg_70").tobytes(), TEST_CONDITIONS["jpeg_70"](img).tobytes())
+        self.assertEqual(apply_condition(img, "screenshot").size, SHARING_CONDITIONS["screenshot"](img).size)
 
 
 class TestJpegQuality(unittest.TestCase):

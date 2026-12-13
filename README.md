@@ -234,6 +234,12 @@ python -m src.calibrate configs/config.yaml checkpoints/v2/best.pt --refit      
   | `balanced` (default) | 0.68 | 0.32 – 0.68 | 1.1% / 1.2% | 87% / 66% |
   | `sensitive` (catches more) | 0.33 | 0.18 – 0.33 | 5.0% / 3.9% | 93% / 78% |
 
+- **In-the-wild check** (`--wild`, report only, never changes the JSON): every val image gets a repeatable "found on the internet" history (`augment.wild_share`: platform downsize, sometimes a screenshot, JPEG / WebP, a third shared on again). On all 10,028 OpenFake val images with the app's 3-model ensemble, the levels flag fewer real photos than on the standard val (cautious 0.15 %, balanced 0.49 %, sensitive 1.69 %; their val targets are 0.26 / 0.93 / 5.0 %), AUC 0.993, so the cut-offs need no change for re-shared images. Its reals are LAION / Pexels photos like the training reals, so new kinds of photos (DOCCI) remain the real weak spot.
+
+  ```bash
+  python -m src.calibrate configs/stage3.yaml checkpoints/ensemble/v2v3dino.ens.json --scan --wild --sources openfake --per-source 10028
+  ```
+
   Whole-image scan, stage-2 model. Test = OpenFake test (unseen generators) + Reddit, 5,000 images; the cut-offs were fitted on val only. Cautious suits accusing or publishing; sensitive suits screening, where a human checks what it flags. Cautious is never below balanced's cut-off and sensitive never above it.
 
 ### Whole-image scan and AI map
@@ -288,6 +294,8 @@ python -m src.expert train configs/config.yaml                     # -> checkpoi
 python -m src.expert fuse configs/config.yaml checkpoints/v2/best.pt  # needs the --scan calibration; writes "expert" into the calib JSON
 python -m src.expert fuse configs/config.yaml checkpoints/v2/best.pt --split test --sources openfake_test,openfake_reddit
 ```
+
+`--wild` fits on the standard val plus the in-the-wild val (above) and switches the expert on only if it gains ≥ 0.002 AUC on the wild part and loses nothing on the standard part. For the 3-model ensemble it gains +0.0013 on standard val and −0.0001 on the wild part, so it stays **off**: re-sharing wipes out the fine noise it reads (expert alone, AUC on OpenFake val: 0.903 on the standard sample, 0.866 with the wild histories).
 
 ## 5. Run the app
 

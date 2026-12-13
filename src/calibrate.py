@@ -40,7 +40,7 @@ from scipy.optimize import minimize_scalar
 from sklearn.metrics import roc_auc_score
 from torch.utils.data import DataLoader, Dataset
 
-from src.augment import TEST_CONDITIONS
+from src.augment import TEST_CONDITIONS, apply_condition
 from src.data import build_transforms, open_rgb, scan_views
 from src.labels import IGNORE
 from src.model import checkpoint_identity, load_detector
@@ -73,7 +73,7 @@ class CondDataset(Dataset):
 
     def __getitem__(self, i):
         try:
-            img = TEST_CONDITIONS[self.conds[i]](open_rgb(self.paths[i]))
+            img = apply_condition(open_rgb(self.paths[i]), self.conds[i], self.paths[i])
             if self.scan:
                 return torch.stack([self.tf(v) for v in scan_views(img, self.scan)]), True
             return self.tf(img), True
@@ -241,7 +241,7 @@ def load_or_collect(args, cfg, ckpt, split, sources, cache):
     if sources:
         df = df[df.source.isin(sources)]
     df = pd.concat(g.sample(min(len(g), args.per_source), random_state=0) for _, g in df.groupby("source"))
-    df = df.assign(condition=df.path.map(condition_for)).reset_index(drop=True)
+    df = df.assign(condition="wild" if getattr(args, "wild", False) else df.path.map(condition_for)).reset_index(drop=True)
     print("images per source:", df.source.value_counts().to_dict(), "| conditions:",
           df.condition.value_counts().to_dict(), flush=True)
     model, ck = load_detector(ckpt, args.device)
@@ -283,17 +283,20 @@ def main():
     ap.add_argument("--split", default="val", choices=["val", "test"])
     ap.add_argument("--sources")
     ap.add_argument("--scan", action="store_true", help="whole-image scan (11 views, mean logit)")
+    ap.add_argument("--wild", action="store_true",
+                    help="report only: every image gets a repeatable re-sharing history (augment.wild_share); "
+                         "cache <ckpt>.<split>_wild[_scan]_logits.npz; the calibration file is never changed")
     args = ap.parse_args()
 
     cfg = yaml.safe_load(open(args.cfg))
     ckpt = args.ckpt or cfg["train"]["checkpoint"]
     out_path = Path(args.out) if args.out else Path(ckpt).with_suffix(".calib.json")
-    cache = Path(args.cache) if args.cache else         Path(ckpt).with_suffix(f".{args.split}{'_scan' if args.scan else ''}_logits.npz")
+    cache = Path(args.cache) if args.cache else         Path(ckpt).with_suffix(f".{args.split}{'_wild' if args.wild else ''}{'_scan' if args.scan else ''}_logits.npz")
     sources = args.sources.split(",") if args.sources else None
     d = load_or_collect(args, cfg, ckpt, args.split, sources, cache)
     y, z, gl, gen = d["binary"].astype(float), d["logit"], d["gen_logits"], d["generator"]
 
-    if args.split == "test":
+    if args.split == "test" or args.wild:
         evaluate_only(d, out_path, args.scan)
         return
 

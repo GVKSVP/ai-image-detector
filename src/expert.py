@@ -11,6 +11,9 @@ python -m src.expert fuse  [config] [main checkpoint]  -> fits the combination o
        model's whole-image scan (cache from `src.calibrate --scan`) and writes it into <main>.calib.json
        under "expert". It is only switched on ("use": true) if it beats the main model alone on val.
 python -m src.expert fuse [config] [main checkpoint] --split test [--sources a,b]   report only
+python -m src.expert fuse [config] [main checkpoint] --wild   fit on the val set + the in-the-wild val set
+       (`src.calibrate --scan --wild`); on only if it gains >= 0.002 AUC on the wild part and loses nothing
+       on the standard part.
 
 Training yields the GPU: if a `src.train` or `src.build_manifest` process starts (the stage pipeline), it
 saves its state and exits; `train` again resumes.
@@ -32,7 +35,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 from torchvision.transforms import functional as TF
 
-from src.augment import TEST_CONDITIONS, MatchJpeg, RandomCorruption
+from src.augment import TEST_CONDITIONS, MatchJpeg, RandomCorruption, apply_condition
 from src.data import ManifestDataset, balanced_sampler, open_rgb, real_jpeg_qualities
 
 DEFAULTS = {"backbone": "resnet18.a1_in1k", "crop": 256, "batch_size": 64, "epochs": 4, "steps_per_epoch": 3000,
@@ -236,7 +239,7 @@ class _ExpertSet(Dataset):
 
     def __getitem__(self, i):
         try:
-            img = TEST_CONDITIONS[self.conds[i]](open_rgb(self.paths[i]))
+            img = apply_condition(open_rgb(self.paths[i]), self.conds[i], self.paths[i])
             return torch.stack(expert_views(img, self.crop)), True
         except Exception:
             return torch.zeros(5, 3, self.crop, self.crop), False
@@ -252,7 +255,7 @@ def expert_logits(model, crop, paths, conds, device, workers=4):
     return torch.cat(out).numpy()
 
 
-def fuse(cfg_path="configs/config.yaml", main_ckpt=None, split="val", sources=None):
+def fuse(cfg_path="configs/config.yaml", main_ckpt=None, split="val", sources=None, wild=False):
     import json
 
     from sklearn.linear_model import LogisticRegression
@@ -263,28 +266,42 @@ def fuse(cfg_path="configs/config.yaml", main_ckpt=None, split="val", sources=No
 
     ec, cfg = config(cfg_path)
     main_ckpt = main_ckpt or cfg["train"]["checkpoint"]
-    cache = Path(main_ckpt).with_suffix(f".{split}_scan_logits.npz")
-    if not cache.exists():
-        raise SystemExit(f"needs {cache}: run python -m src.calibrate {cfg_path} {main_ckpt} --scan"
-                         + (" --split test --sources ..." if split == "test" else ""))
-    d = dict(np.load(cache, allow_pickle=False))
-    if sources:
-        k = np.isin(d["source"], sources)
-        d = {key: v[k] for key, v in d.items()}
     calib_path = Path(main_ckpt).with_suffix(".calib.json")
     calib = json.loads(calib_path.read_text())
     tb = calib["scan"]["binary_temperature"]
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model, ck = load_expert(ec["checkpoint"], device)
-    ecache = Path(main_ckpt).with_suffix(f".{split}_expert_logits.npz")
     stamp = np.array([str(Path(ec["checkpoint"]).resolve()), str(ck.get("epoch")), str(ck.get("val", {}).get("auc"))])
-    old = np.load(ecache) if ecache.exists() else None
-    if old is not None and "stamp" in old and np.array_equal(old["stamp"], stamp) and np.array_equal(old["path"], d["path"]):
-        ze = old["logit"]  # same images, same expert checkpoint
-    else:
+
+    def load_set(tag):  # the main model's cached scan logits + the expert's logits on the same images
+        cache = Path(main_ckpt).with_suffix(f".{split}{tag}_scan_logits.npz")
+        if not cache.exists():
+            raise SystemExit(f"needs {cache}: run python -m src.calibrate {cfg_path} {main_ckpt} --scan"
+                             + (" --wild --sources openfake" if tag else "")
+                             + (" --split test --sources ..." if split == "test" else ""))
+        d = dict(np.load(cache, allow_pickle=False))
+        if sources:
+            k = np.isin(d["source"], sources)
+            d = {key: v[k] for key, v in d.items()}
+        ecache = Path(main_ckpt).with_suffix(f".{split}{tag}_expert_logits.npz")
+        old = np.load(ecache) if ecache.exists() else None
+        if old is not None and "stamp" in old and np.array_equal(old["stamp"], stamp) and np.array_equal(old["path"], d["path"]):
+            return d, old["logit"]  # same images, same expert checkpoint
         print(f"expert on {len(d['path'])} images ...", flush=True)
         ze = expert_logits(model, ck["crop"], d["path"], d["condition"], device)
         np.savez(ecache, logit=ze, path=d["path"], stamp=stamp)
+        return d, ze
+
+    d, ze = load_set("")
+    d["subset"] = np.full(len(d["path"]), "standard")
+    if wild:
+        # --wild: also the in-the-wild val set (src.calibrate --wild); the fit uses both, each is judged alone
+        dw, zw = load_set("_wild")
+        dw["subset"] = np.full(len(dw["path"]), "wild")
+        keys = ("logit", "binary", "source", "path", "condition", "subset")
+        d = {k: np.concatenate([d[k], dw[k]]) for k in keys}
+        d["source"] = np.where(d["subset"] == "wild", np.char.add(d["source"].astype(str), "_wild"), d["source"])
+        ze = np.concatenate([ze, zw])
     y, zm = d["binary"].astype(int), d["logit"]
     X = np.stack([zm, ze], 1)
 
@@ -335,6 +352,15 @@ def fuse(cfg_path="configs/config.yaml", main_ckpt=None, split="val", sources=No
     band, band_stats = choose_band(p_cv, y)
     gain = rows["overall"]["auc_fused"] - rows["overall"]["auc_main"]
     use = gain >= 0.002
+    if wild:  # on with the in-the-wild set only if it gains there and costs nothing on the standard val
+        subs = {}
+        for sub in ("standard", "wild"):
+            k = d["subset"] == sub
+            subs[sub] = float(roc_auc_score(y[k], p_cv[k]) - roc_auc_score(y[k], p_main[k]))
+            print(f"val (5-fold) {sub:8s} AUC gain {subs[sub]:+.4f}")
+        gain = subs["wild"]
+        use = subs["wild"] >= 0.002 and subs["standard"] >= 0.0
+        rows["subset_gain"] = {k: round(v, 4) for k, v in subs.items()}
     calib["expert"] = {"checkpoint": Path(ec["checkpoint"]).as_posix(), "expert_epoch": ck.get("epoch"),
                        "weights": [float(w) for w in lr.coef_[0]], "bias": float(lr.intercept_[0]),
                        "uncertain_band": band, "modes": fit_modes(p_cv, y, band), "use": bool(use),
@@ -354,4 +380,4 @@ if __name__ == "__main__":
     if a[0] == "train":
         sys.exit(train(*pos[:1]))
     fuse(*pos[:2], split=opts.get("--split", "val"),
-         sources=opts["--sources"].split(",") if "--sources" in opts else None)
+         sources=opts["--sources"].split(",") if "--sources" in opts else None, wild="--wild" in a)

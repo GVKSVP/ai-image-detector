@@ -228,3 +228,34 @@ SHARING_CONDITIONS = {
     "rephoto": Condition(("rephoto", 1000)),
 }
 ALL_CONDITIONS = {**TEST_CONDITIONS, **SHARING_CONDITIONS}
+
+
+def _shrink(img: Image.Image, factor: float) -> Image.Image:
+    """A real downsize (the image stays smaller), as platforms do: Lanczos, unlike rescale."""
+    return img.resize((max(8, round(img.width * factor)), max(8, round(img.height * factor))), Image.LANCZOS)
+
+
+def wild_share(img: Image.Image, key: str) -> Image.Image:
+    """A repeatable "found on the internet" history for one image (the same key always gives the same
+    chain): most images are downsized by a platform (long side 720-1600 px), some are screenshots
+    (phone 1080 px or a 600 px desktop crop), every one gets a lossy save (JPEG 70-92 or WebP 75-90), and
+    about a third are shared on again (slightly smaller, JPEG 75-88). Used for the in-the-wild val set
+    (src.calibrate --wild): the fixed conditions apply one step each, real re-shared images had several."""
+    rnd = random.Random(int(hashlib.md5(("wild" + key).encode()).hexdigest()[:12], 16))
+    if rnd.random() < 0.2:
+        img = screenshot(img, rnd.choice((1080, 600)), frame=rnd.random() < 0.6, dark=rnd.random() < 0.3)
+    elif rnd.random() < 0.8:
+        side = rnd.choice((720, 1080, 1280, 1600))
+        if max(img.size) > side:
+            img = _shrink(img, side / max(img.size))
+    img = jpeg(img, rnd.randint(70, 92)) if rnd.random() < 0.75 else webp(img, rnd.randint(75, 90))
+    if rnd.random() < 0.35:
+        if rnd.random() < 0.5 and min(img.size) > 300:
+            img = _shrink(img, rnd.uniform(0.6, 0.9))
+        img = jpeg(img, rnd.randint(75, 88))
+    return img
+
+
+def apply_condition(img: Image.Image, cond: str, key: str = "") -> Image.Image:
+    """A named condition (ALL_CONDITIONS), or "wild" = wild_share keyed by `key` (the file path)."""
+    return wild_share(img, key) if cond == "wild" else ALL_CONDITIONS[cond](img)
