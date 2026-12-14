@@ -134,7 +134,8 @@ def _load_ensemble(path, device):
 
 
 # best first (README: "Which model"): v2 + v3 + DINOv3, then stage 2 + stage 3, all averaged
-ENSEMBLES = [Path("checkpoints/ensemble/v2v3dino.ens.json"), Path("checkpoints/ensemble/v2v3.ens.json")]
+ENSEMBLES = [Path("checkpoints/ensemble/v2v6dino.ens.json"), Path("checkpoints/ensemble/v2v3dino.ens.json"),
+             Path("checkpoints/ensemble/v2v3.ens.json")]
 
 
 def default_checkpoint() -> str:

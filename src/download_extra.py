@@ -3,6 +3,7 @@
 python -m src.download_extra                 # the three stage-4 sets
 python -m src.download_extra mj7_felix       # just one
 python -m src.download_extra real_pets real_vizwiz real_textvqa   # stage 5: real photos (see REAL_SETS below)
+python -m src.download_extra real_phone      # stage 6: recent phone photos from Wikimedia Commons (see phones())
 
 Stage-4 sets (all fake-only; written into data/raw/openfake/train/<folder>/ so the sampler balances them against
 that source's real photos and MatchJpeg uses its JPEG qualities, the same rule as stage 3):
@@ -266,7 +267,156 @@ def real_set(folder: str):
     return 0
 
 
-SETS = {"mj7_felix": mj7_felix, "flux2_fredy": flux2_fredy, "flux2_stock": flux2_stock,
+# Stage 6: recent phone photos (computational photography: night modes, digital zoom, portrait blur), the real
+# photos the app flags most after DOCCI (probe 2026-12-13: 6.2 % at sensitive vs 0.5 % for camera photos).
+# Wikimedia Commons "Taken with <phone>" categories; free licenses only; many photographers (capped per
+# category and overall). Commons asks clients to fetch its standard thumbnail sizes, not originals (originals
+# gave HTTP 429), so each photo is its 1920-px thumbnail (Wikimedia's JPEG, q ~87), one request at a time.
+# The held-out part is chosen by **uploader**, not by file, so real_test/test/real_phone measures photos by
+# people the model never saw. Attribution (title, author, license) in data/raw/_meta/commons_phones.csv.
+COMMONS_API = "https://commons.wikimedia.org/w/api.php"
+COMMONS_UA = "ai-image-detector-research/0.1 (non-commercial research script)"
+PHONE_CATS = [
+    *(f"Google Pixel {m}" for m in ("4a", "4a (5G)", "5", "5a", "6", "6 Pro", "6a", "7", "7 Pro", "7a", "8",
+                                    "8 Pro", "8a", "9", "9 Pro", "9 Pro XL", "9a", "10", "10 Pro", "10 Pro XL")),
+    *(f"Samsung Galaxy {m}" for m in ("S20 FE 5G", "S21 5G", "S21 Ultra 5G", "S21 FE 5G", "S22 5G",
+                                      "S22 Ultra 5G", "S23", "S23 Ultra", "S24", "S24 Ultra", "S25 Ultra",
+                                      "S26 Ultra", "A51", "A53 5G", "A54 5G", "A55 5G", "A57 5G")),
+    *(f"iPhone {m}" for m in ("11 Pro Max", "12 Pro", "XS Max", "15 Pro Max (main camera)")),
+    "Xiaomi Redmi K40", "Xiaomi Poco X3 Pro", "Xiaomi Mi A3", "Xiaomi Redmi 10A", "OnePlus Nord",
+]
+PHONES_N = int(os.environ.get("PHONES_N", "400"))          # photos per category
+FREE_LICENSES = ("cc0", "cc by", "cc-by", "public domain", "pd")
+
+
+def _commons(**params):
+    params["format"] = "json"
+    for t in range(6):
+        try:
+            r = COMMONS_SESSION.get(COMMONS_API, params=params, timeout=60)
+            if r.status_code == 200:
+                return r.json()
+            wait = int(r.headers.get("retry-after", 0) or 0)
+        except requests.RequestException:
+            wait = 0
+        time.sleep(max(wait, 5 * (t + 1)))
+    raise RuntimeError("Commons API failed")
+
+
+COMMONS_SESSION = requests.Session()
+COMMONS_SESSION.headers["User-Agent"] = COMMONS_UA
+
+
+def phone_pick(infos, per_cat, user_count, per_user_cat=15, per_user_all=60):
+    """Choose up to per_cat (title, info) pairs: free-licensed JPEGs >= 2000 px (so the 1920-px thumbnail is a
+    real downscale), in a fixed order (hash of the title), at most per_user_cat per uploader in this category and
+    per_user_all overall (user_count is updated)."""
+    out, here = [], {}
+    for title in sorted(infos, key=lambda t: hashlib.md5(t.encode()).hexdigest()):
+        ii = infos[title]
+        lic = ii.get("extmetadata", {}).get("LicenseShortName", {}).get("value", "").lower()
+        u = ii.get("user", "")
+        if (ii.get("mime") != "image/jpeg" or not lic.startswith(FREE_LICENSES) or not ii.get("thumburl")
+                or max(ii.get("width", 0), ii.get("height", 0)) < 2000
+                or here.get(u, 0) >= per_user_cat or user_count.get(u, 0) >= per_user_all):
+            continue
+        here[u] = here.get(u, 0) + 1
+        user_count[u] = user_count.get(u, 0) + 1
+        out.append((title, ii))
+        if len(out) >= per_cat:
+            break
+    return out
+
+
+def phone_dest(title: str, user: str) -> Path:
+    fname = f"real_phone_{hashlib.md5(title.encode()).hexdigest()[:16]}.jpg"
+    if held_out("user:" + user):
+        return RAW / "real_test" / "test" / "real_phone" / fname
+    return RAW / "openfake" / "train" / "real_phone" / fname
+
+
+def phones():
+    meta_path = META / "commons_phones.csv"
+    rows = {}
+    if meta_path.exists():
+        with open(meta_path, newline="", encoding="utf-8") as f:
+            rows = {r["title"]: r for r in csv.DictReader(f)}
+    user_count = {}
+    for r in rows.values():
+        user_count[r["user"]] = user_count.get(r["user"], 0) + 1
+    failed = 0
+    for cat in PHONE_CATS:
+        mark = META / "commons_phones" / (hashlib.md5(cat.encode()).hexdigest()[:12] + ".done")
+        if mark.exists():
+            continue
+        try:
+            n_ok, n_picked, n_titles = _phone_cat(cat, rows, user_count, meta_path)
+        except (RuntimeError, requests.RequestException) as e:   # Commons down for a while: skip, a rerun retries
+            print(f"{cat}: skipped ({e})", flush=True)
+            failed += 1
+            continue
+        failed += n_picked - n_ok
+        if n_ok == n_picked:                     # else a rerun tries the missing ones again
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            mark.write_text("done")
+        print(f"{cat}: {n_titles} candidates, {n_ok} saved, {len(rows)} in all, "
+              f"{len(user_count)} uploaders", flush=True)
+    print(f"done: {len(rows)} photos, {failed} failed")
+    return failed
+
+
+def _phone_cat(cat, rows, user_count, meta_path):
+    """One category: list it, pick, download; rows / user_count are updated. Returns (saved, picked, candidates)."""
+    titles, cont = [], {}
+    while len(titles) < 3000:
+        d = _commons(action="query", list="categorymembers", cmtitle=f"Category:Taken with {cat}",
+                     cmtype="file", cmlimit=500, **cont)
+        titles += [m["title"] for m in d.get("query", {}).get("categorymembers", [])]
+        if "continue" not in d:
+            break
+        cont = {"cmcontinue": d["continue"]["cmcontinue"]}
+    titles = [t for t in sorted(titles, key=lambda t: hashlib.md5(t.encode()).hexdigest()) if t not in rows]
+    infos = {}
+    for i in range(0, min(len(titles), PHONES_N * 4), 50):
+        d = _commons(action="query", prop="imageinfo", titles="|".join(titles[i:i + 50]),
+                     iiprop="url|size|mime|user|extmetadata", iiurlwidth=1920,
+                     iiextmetadatafilter="LicenseShortName|Artist")
+        for p in d.get("query", {}).get("pages", {}).values():
+            if p.get("imageinfo"):
+                infos[p["title"]] = p["imageinfo"][0]
+    have = sum(r["category"] == cat for r in rows.values())
+    picked = phone_pick(infos, max(PHONES_N - have, 0), user_count)
+    n_ok = 0
+    for title, ii in picked:
+        path = phone_dest(title, ii.get("user", ""))
+        if not path.exists():
+            r = None
+            for t in range(4):
+                try:
+                    r = COMMONS_SESSION.get(ii["thumburl"], timeout=120)
+                except requests.RequestException:
+                    r = None
+                if r is not None and r.status_code == 200:
+                    break
+                wait = int(r.headers.get("retry-after", 0) or 0) if r is not None else 0
+                time.sleep(max(wait, 10 * (t + 1)))
+            if r is None or r.status_code != 200 or not save(path, r.content):
+                continue
+            time.sleep(1.0)                  # one request at a time, about one per second
+        artist = ii.get("extmetadata", {}).get("Artist", {}).get("value", "")
+        rows[title] = {"title": title, "user": ii.get("user", ""), "category": cat,
+                       "license": ii.get("extmetadata", {}).get("LicenseShortName", {}).get("value", ""),
+                       "artist": artist[:200], "url": ii.get("descriptionurl", ""), "path": path.as_posix()}
+        n_ok += 1
+    META.mkdir(parents=True, exist_ok=True)
+    with open(meta_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, ["title", "user", "category", "license", "artist", "url", "path"])
+        w.writeheader()
+        w.writerows(rows.values())
+    return n_ok, len(picked), len(titles)
+
+
+SETS = {"mj7_felix": mj7_felix, "flux2_fredy": flux2_fredy, "flux2_stock": flux2_stock, "real_phone": phones,
         **{k: (lambda k=k: real_set(k)) for k in REAL_SETS}}
 
 if __name__ == "__main__":

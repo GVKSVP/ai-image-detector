@@ -166,6 +166,31 @@ Result, v2 + v5 + DINOv3 against the app's v2 + v3 + DINOv3 (same tests; real ph
 
 Mixed test (OpenFake test + Reddit): real photos flagged 0.93 % → 0.93 %, AI caught 69.5 % → 70.7 %; robustness AUC within 0.005 in all 48 cells; real videos AUC 0.972 → 0.974. So the new photos of the same kind were learned, but the independent false alarms did not drop (DOCCI −6 photos of 2,285; ImageNet and Reddit +3 each). The rule set before the run asked for DOCCI clearly lower with ImageNet and Reddit not worse, so the app keeps v2 + v3 + DINOv3. As in stage 4: data from one or two sources teaches those sources; DOCCI's style (2048 × 1536 phone photos at JPEG 75) is not covered by them.
 
+### Stage 6: recent phone photos from many photographers (adopted: the app's model)
+
+Before downloading anything, a probe checked which real photos the app flags: household photos from dedicated cameras (Dollar Street) 0 %, the same photos resized and saved like DOCCI's 0 %, real photos with blurred patches (like DOCCI's privacy blur) about the same as without; **recent phone photos from Wikimedia Commons 1.5 % at balanced and 6.2 % at sensitive**, the closest to DOCCI (3.15 % / 10.4 %). The most-flagged ones show phone processing: digital-zoom crops, portrait-mode blur.
+
+`python -m src.download_extra real_phone` fetches free-licensed (CC0 / CC-BY / CC-BY-SA / public domain) JPEG photos from 46 Commons categories "Taken with <phone>" (Pixel 4a–10, Galaxy S20–S26 and A series, iPhone 11–15 Pro, Xiaomi, OnePlus): originals of at least 2000 px, Wikimedia's standard 1920 px version, at most 15 photos per uploader per category and 60 overall, one request at a time. Whole uploaders are held out (15 % of them, into `data/raw/real_test/test/real_phone/`), so the phone test is people the model never saw. Authors and licenses go to `data/raw/_meta/commons_phones.csv`. A category that fails (Commons API error) is skipped and retried on the next run. This run saved 3,777 photos from 720 uploaders (3,275 train, 506 held out); the API stopped it before the iPhone 12 Pro / XS Max / 15 Pro Max, Xiaomi and OnePlus Nord categories, so the set leans Pixel and Galaxy. `configs/stage6.yaml` fine-tunes the stage-3 model for 3 epochs with these photos drawn 4× as often as the other reals.
+
+Result, v2 + v6 + DINOv3 against the previous app v2 + v3 + DINOv3 (rules set before the run; real photos called AI at the balanced level):
+
+| Real photos | Before | Stage 6 |
+|---|---|---|
+| **DOCCI (independent, never trained on)** | 3.15 % (72 of 2,285) | **1.84 % (42)** |
+| ImageNet (independent) | 0.17 % | 0.25 % |
+| Reddit (independent) | 0.77 % | 0.84 % |
+| held-out phone photos (other uploaders) | 1.19 % | 0.40 % |
+
+DOCCI at the cautious level 1.40 % → 0.70 %, at sensitive 10.4 % → 6.4 %. Mixed test (OpenFake test + Reddit): real photos flagged 0.93 % → 0.50 %, AI caught 69.5 % → 70.1 %, AUC 0.973 → 0.978. Robustness (48 source × condition cells): none more than 0.005 AUC worse (worst Reddit resize ×0.25, −0.002); OpenFake test +0.005 on average, screenshots and photos of a screen included. Real videos: AUC 0.972 → 0.976, AI clips caught with ≤ 2 % / ≤ 5 % of real clips flagged 81.2 / 88.5 % → 82.7 / 88.8 %. So the app switched to `checkpoints/ensemble/v2v6dino.ens.json`. Unlike stages 4 and 5, the gain carried over to a source that was never trained on: varied photos from many photographers and phones, not one archive.
+
+```bash
+python -m src.download_extra real_phone           # PHONES_N photos per category (default 150), ~6 h
+python -m src.build_manifest configs/stage6.yaml
+python -m src.train configs/stage6.yaml --init-from checkpoints/v3/best.pt
+python -m src.calibrate configs/stage3.yaml checkpoints/ensemble/v2v6dino.ens.json
+python -m src.calibrate configs/stage3.yaml checkpoints/ensemble/v2v6dino.ens.json --scan
+```
+
 ### Unattended stage 2
 
 ```bash
@@ -323,7 +348,7 @@ python -m streamlit run app/streamlit_app.py    # the older Streamlit UI: http:/
 ```
 `python -m ...` also works when `uvicorn` / `streamlit` were installed outside the virtual environment (no `uvicorn.exe` in `.venv\Scripts`).
 
-- **Which model:** the `CHECKPOINT` environment variable if it is set. Otherwise the first of these ensembles whose spec and member checkpoints all exist (section 3): `checkpoints/ensemble/v2v3dino.ens.json` (stage 2 + stage 3 + DINOv3), then `checkpoints/ensemble/v2v3.ens.json` (stage 2 + stage 3); else `train.checkpoint` from `configs/config.yaml` (`checkpoints/v2/best.pt`) if that file exists, otherwise `checkpoints/best.pt`. Class names come from the checkpoint.
+- **Which model:** the `CHECKPOINT` environment variable if it is set. Otherwise the first of these ensembles whose spec and member checkpoints all exist (section 3): `checkpoints/ensemble/v2v6dino.ens.json` (stage 2 + stage 6 + DINOv3), then `checkpoints/ensemble/v2v3dino.ens.json` (stage 2 + stage 3 + DINOv3), then `checkpoints/ensemble/v2v3.ens.json` (stage 2 + stage 3); else `train.checkpoint` from `configs/config.yaml` (`checkpoints/v2/best.pt`) if that file exists, otherwise `checkpoints/best.pt`. Class names come from the checkpoint.
 - **UI → API:** the UI sends images to `API_URL` (default `http://127.0.0.1:8000`) and accepts JPG, PNG and WebP images and MP4, MOV, WebM, AVI and MKV videos. Streamlit listens on all network interfaces by default; add `--server.address 127.0.0.1` to keep it on your machine.
 - **API:**
   - `GET /health` returns `{"ok": true, "device": ..., "model": {"checkpoint", "epoch", "calibrated", "scan_available", "scan_default", "expert"}}`. A 503 from `/feedback` means the server's feedback folder is not writable.
@@ -348,13 +373,13 @@ python -m streamlit run app/streamlit_app.py    # the older Streamlit UI: http:/
 
 The video's own C2PA Content Credentials are checked as for images (`provenance.inspect_video`); no other video metadata is read.
 
-**Tested on real video** (`python -m src.video eval <folder> <checkpoint>`: every clip in `<folder>/<real|ai>/<group>/` at the 3 alert levels, per-group rates and AUC, one CSV row per clip). 260 AI clips from 9 generators (Rapidata's text-to-video preference set: Sora, Veo 2, Veo 3, Runway Gen-3 Alpha, Pika, Pika 2.2, Luma Ray2, Hunyuan, Wan 2.1) and 160 real clips (Kinetics YouTube clips, Pexels stock footage), 16 frames each, never used for training. Stage-2 model, balanced level: Sora, Runway 100 % called AI (both also carry signed Content Credentials), Pika 90 %, Veo 2 90 %, Wan 2.1 75 %, Hunyuan 60 %, Veo 3 57 %, Ray2 55 %; real clips called AI 1–2 %. From the pixels alone (no metadata), AUC 0.948 (stage 3: 0.956, but 4–5 % of real clips called AI). 2-model ensemble: AUC 0.960, Veo 3 68 %, Ray2 60 %, Hunyuan 65 %, real clips 2–3 %. **The app's 3-model ensemble: AUC 0.972**; Sora, Runway, Pika 100 %, Pika 2.2 90 %, Veo 2 90 %, Wan 2.1 75 %, Ray2 70 %, Hunyuan 65 %, Veo 3 64 % called AI; **real clips 0–1 %**. With at most 2 % of real clips flagged it catches 81 % of the AI clips (stage 2: 77 %, stage 3: 60 %, 2-model: 73 %); with at most 5 %, 88 % (83, 84, 87 %). Caveat: the AI and real clips come from different sources, so they also differ in resolution and length. The model was trained on still images only, and 1 s of generated footage inside a real clip (a synthetic test) shows as a bump but not an AI verdict at 16 frames. Speed: ~1 s for 16 frames of 960 × 540 on the GPU (decoding ~0.2–0.4 s).
+**Tested on real video** (`python -m src.video eval <folder> <checkpoint>`: every clip in `<folder>/<real|ai>/<group>/` at the 3 alert levels, per-group rates and AUC, one CSV row per clip). 260 AI clips from 9 generators (Rapidata's text-to-video preference set: Sora, Veo 2, Veo 3, Runway Gen-3 Alpha, Pika, Pika 2.2, Luma Ray2, Hunyuan, Wan 2.1) and 160 real clips (Kinetics YouTube clips, Pexels stock footage), 16 frames each, never used for training. Stage-2 model, balanced level: Sora, Runway 100 % called AI (both also carry signed Content Credentials), Pika 90 %, Veo 2 90 %, Wan 2.1 75 %, Hunyuan 60 %, Veo 3 57 %, Ray2 55 %; real clips called AI 1–2 %. From the pixels alone (no metadata), AUC 0.948 (stage 3: 0.956, but 4–5 % of real clips called AI). 2-model ensemble: AUC 0.960, Veo 3 68 %, Ray2 60 %, Hunyuan 65 %, real clips 2–3 %. **Stage 2 + 3 + DINOv3: AUC 0.972**; Sora, Runway, Pika 100 %, Pika 2.2 90 %, Veo 2 90 %, Wan 2.1 75 %, Ray2 70 %, Hunyuan 65 %, Veo 3 64 % called AI; **real clips 0–1 %**. With at most 2 % of real clips flagged it catches 81 % of the AI clips (stage 2: 77 %, stage 3: 60 %, 2-model: 73 %); with at most 5 %, 88 % (83, 84, 87 %). **The app's model (stage 2 + 6 + DINOv3): AUC 0.976**, 82.7 % / 88.8 % caught at ≤ 2 % / ≤ 5 % of real clips flagged; real clips called AI 0–1 %, Veo 3 64 %, Ray2 70 %, Hunyuan 65 %. Caveat: the AI and real clips come from different sources, so they also differ in resolution and length. The model was trained on still images only, and 1 s of generated footage inside a real clip (a synthetic test) shows as a bump but not an AI verdict at 16 frames. Speed: ~1 s for 16 frames of 960 × 540 on the GPU (decoding ~0.2–0.4 s).
 
 **Docker / Hugging Face Space:** see [deploy/README_DEPLOY.md](deploy/README_DEPLOY.md) (CPU and GPU images, `docker compose up --build`, one-port Space). Weights are never inside the image.
 
 ## Results
 
-**The app's model: stage 2 + stage 3 + DINOv3, averaged** (whole-image scan, balanced alert level, each model with its own calibration fitted on val; test = 2,000 OpenFake test + 2,000 Reddit images, never trained on):
+**The app's model: stage 2 + stage 6 + DINOv3, averaged** (stage 6 = stage 3 fine-tuned on recent phone photos, section 3) (whole-image scan, balanced alert level, each model with its own calibration fitted on val; test = 2,000 OpenFake test + 2,000 Reddit images, never trained on):
 
 | Model | Real photos flagged as AI | AI images caught | Test AUC (OpenFake test · Reddit) |
 |---|---|---|---|
@@ -362,9 +387,10 @@ The video's own C2PA Content Credentials are checked as for images (`provenance.
 | stage 3 | 2.50 % | 72.4 % | 0.974 · 0.954 |
 | DINOv3 alone | 1.36 % | 69.4 % | 0.973 · 0.957 |
 | stage 2 + 3 | 1.21 % | 68.9 % | 0.976 · 0.962 |
-| **stage 2 + 3 + DINOv3** | **0.93 %** | **69.5 %** | **0.980 · 0.967** |
+| stage 2 + 3 + DINOv3 | 0.93 % | 69.5 % | 0.980 · 0.967 |
+| **stage 2 + 6 + DINOv3** | **0.50 %** | **70.1 %** | **0.987 · 0.967** |
 
-Other alert levels (3-model vs 2-model): cautious flags 0.21 % of real photos (0.57 %) and catches 60.3 % (59.2 %); sensitive 3.99 % (5.28 %) and 83.0 % (82.0 %). On Reddit the balanced level flags 0.77 % of real photos (2-model: 1.54 %).
+Stage 2 + 6 + DINOv3: cautious flags 0.07 % of real photos and catches 60.1 %, sensitive 2.78 % and 83.3 %; DOCCI real photos 1.84 % at balanced (stage 2 + 3 + DINOv3: 3.15 %). Mean robustness AUC (5,000 per source, 12 conditions): Reddit 0.940, OpenFake test 0.987; screenshots 600 px + JPEG 80: CIFAKE 0.994, ArtiFact 0.974, Reddit 0.894 (card `reports/ens6/model_card.md`). Earlier ensembles, other alert levels (stage 2 + 3 + DINOv3 vs 2-model): cautious flags 0.21 % of real photos (0.57 %) and catches 60.3 % (59.2 %); sensitive 3.99 % (5.28 %) and 83.0 % (82.0 %). On Reddit the balanced level flags 0.77 % of real photos (2-model: 1.54 %).
 
 On the robustness tests (5,000 images per source, 12 conditions incl. screenshots and photos of a screen) the 3-model AUC is higher than or equal to the 2-model one in all 48 source × condition cases; mean AUC on Reddit 0.941 (2-model 0.927, stage 2 0.921, stage 3 0.917) and on OpenFake test 0.983 (0.978). Screenshots, 600 px + JPEG 80 (AUC, stage 2 → 2-model → 3-model): CIFAKE 0.957 → 0.992 → 0.993, ArtiFact 0.933 → 0.964 → 0.973, Reddit 0.835 → 0.876 → 0.894. Benchmark cards: `reports/ens3/model_card.md` (3-model), `reports/ens/model_card.md` (2-model), `reports/v3/model_card.md` (stage 3).
 
@@ -429,7 +455,7 @@ configs/stage1.yaml     stage 1: CIFAKE, GenImage, ArtiFact, Kaggle -> checkpoin
 configs/stage3.yaml     stage 3: more data for the weakest generators, fine-tuned from stage 2 -> checkpoints/v3/
 configs/smoke.yaml      one short epoch to check the pipeline
 src/download_data.py    download the datasets from Hugging Face and extract the images (resumable)
-src/download_extra.py   stage-4 extra Midjourney 7 / FLUX.2 images (held-out weak_test) and stage-5 real photos (held-out real_test)
+src/download_extra.py   stage-4 extra Midjourney 7 / FLUX.2 images (held-out weak_test) stage-5 real photos and stage-6 Commons phone photos (held-out real_test)
 src/labels.py           generator classes and folder-name -> class rules
 src/build_manifest.py   scan data/raw/ into one CSV manifest
 src/data.py             dataset, image decoding (open_rgb), balanced sampler

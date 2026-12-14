@@ -219,7 +219,8 @@ async function health() {
   try {
     const h = await (await fetch("/health")).json();
     const m = h.model || {};
-    const name = (m.checkpoint || "").includes("v2v3dino") ? "3-model ensemble (v2 + v3 + DINOv3)"
+    const name = (m.checkpoint || "").includes("v2v6dino") ? "3-model ensemble (v2 + v6 + DINOv3)"
+               : (m.checkpoint || "").includes("v2v3dino") ? "3-model ensemble (v2 + v3 + DINOv3)"
                : (m.checkpoint || "").includes(".ens.json") ? "ensemble" : (m.checkpoint || "model");
     $("dot").className = "dot ok";
     $("status").textContent = `Ready · ${name} · ${String(h.device).toUpperCase()}`;

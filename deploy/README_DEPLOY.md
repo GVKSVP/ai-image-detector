@@ -25,11 +25,11 @@ which is where training saves the model (`checkpoints/best.pt` is the older stag
   run the command in the container or set `C2PA_TRUST_DIR` to a mounted folder with the two `.pem` files.
 - `MODEL_URL` / `CALIB_URL` fetch only `best.pt` and `best.calib.json`; mount the folder for the other files,
   or fetch several with `MODEL_BASE_URL` + `MODEL_FILES` (next item).
-- **Ensemble** (stage 2 + stage 3 + DINOv3 averaged, the default when running from the repo, see the main README): set
-  `CHECKPOINT=/app/checkpoints/ensemble/v2v3dino.ens.json`. With a mounted `checkpoints/` folder that is all. Without
+- **Ensemble** (stage 2 + stage 6 + DINOv3 averaged, the default when running from the repo, see the main README): set
+  `CHECKPOINT=/app/checkpoints/ensemble/v2v6dino.ens.json`. With a mounted `checkpoints/` folder that is all. Without
   one, upload the files to a model repo in the same layout as `checkpoints/` and set
   `MODEL_BASE_URL=https://huggingface.co/<user>/<model-repo>/resolve/main` and
-  `MODEL_FILES="ensemble/v2v3dino.ens.json ensemble/v2v3dino.ens.calib.json ensemble/v2v3dino.ens.refs.npz v2/best.pt=<sha256> v3/best.pt=<sha256> dinov3/best.pt=<sha256>"`
+  `MODEL_FILES="ensemble/v2v6dino.ens.json ensemble/v2v6dino.ens.calib.json ensemble/v2v6dino.ens.refs.npz v2/best.pt=<sha256> v6/best.pt=<sha256> dinov3/best.pt=<sha256>"`
   (paths relative to the folder, each optionally `=<sha256>`; saved under `/app/checkpoints/`, only if missing).
   The spec names its members as `checkpoints/v2/best.pt` etc., relative to `/app`, so that layout matters; the
   start script stops with the list of missing members otherwise. Same rules as `MODEL_URL`: https only,
@@ -88,7 +88,7 @@ You do all uploads yourself; nothing here uploads anything.
         (OpenFake, Tiny-GenImage). Results are probabilistic, not proof.
 4. Add Space variables: `APP_PORT=7860`, `CHECKPOINT=/app/checkpoints/v2/best.pt`,
    `MODEL_URL=https://huggingface.co/<user>/<model-repo>/resolve/main/best.pt`.
-   For the ensemble instead: `CHECKPOINT=/app/checkpoints/ensemble/v2v3dino.ens.json` plus `MODEL_BASE_URL` and
+   For the ensemble instead: `CHECKPOINT=/app/checkpoints/ensemble/v2v6dino.ens.json` plus `MODEL_BASE_URL` and
    `MODEL_FILES` as in "Optional files and settings".
    **The website:** also set `MODE=api` and `API_PORT=7860`: the Space then shows the website (API on the same port).
    Otherwise the default `MODE=all` runs the API on 127.0.0.1:8000 and Streamlit on 7860.
