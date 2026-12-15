@@ -219,9 +219,9 @@ async function health() {
   try {
     const h = await (await fetch("/health")).json();
     const m = h.model || {};
-    const name = (m.checkpoint || "").includes("v2v6dino") ? "3-model ensemble (v2 + v6 + DINOv3)"
-               : (m.checkpoint || "").includes("v2v3dino") ? "3-model ensemble (v2 + v3 + DINOv3)"
-               : (m.checkpoint || "").includes(".ens.json") ? "ensemble" : (m.checkpoint || "model");
+    const ck = m.checkpoint || "", em = ck.match(/(v\d+)(v\d+)dino\.ens\.json/);
+    const name = em ? `3-model ensemble (${em[1]} + ${em[2]} + DINOv3)`
+               : ck.includes(".ens.json") ? "ensemble" : (ck || "model");
     $("dot").className = "dot ok";
     $("status").textContent = `Ready · ${name} · ${String(h.device).toUpperCase()}`;
     if (!m.scan_available) { $("scan").checked = false; $("scan").disabled = true; state.scan = false; }

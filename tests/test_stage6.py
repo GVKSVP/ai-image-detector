@@ -76,3 +76,35 @@ class TestPhonesSkip(unittest.TestCase):
             calls.clear()
             dx.phones()
             self.assertEqual(calls, ["A"])
+
+
+class TestCommonsBackoff(unittest.TestCase):
+    """Rate limits: wait at least retry-after, back off longer each time, pause after every good answer."""
+
+    class Resp:
+        def __init__(self, code, retry=None):
+            self.status_code, self.headers = code, ({"retry-after": str(retry)} if retry else {})
+
+        def json(self):
+            return {"ok": True}
+
+    def run_with(self, answers):
+        from unittest import mock
+        sleeps = []
+        with mock.patch.object(dx.COMMONS_SESSION, "get", side_effect=answers), \
+                mock.patch.object(dx.time, "sleep", side_effect=sleeps.append):
+            try:
+                return dx._commons(action="query"), sleeps
+            except RuntimeError:
+                return None, sleeps
+
+    def test_429_then_ok(self):
+        got, sleeps = self.run_with([self.Resp(429, 46), self.Resp(429), self.Resp(200)])
+        self.assertEqual(got, {"ok": True})
+        self.assertEqual(sleeps, [46, 60, dx.API_PAUSE])     # retry-after, then 30 s doubled, then the pause
+
+    def test_gives_up(self):
+        got, sleeps = self.run_with([self.Resp(429)] * 10)
+        self.assertIsNone(got)
+        self.assertEqual(len(sleeps), 10)
+        self.assertEqual(max(sleeps), 600)                    # capped at 10 min

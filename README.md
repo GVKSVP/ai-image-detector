@@ -191,6 +191,22 @@ python -m src.calibrate configs/stage3.yaml checkpoints/ensemble/v2v6dino.ens.js
 python -m src.calibrate configs/stage3.yaml checkpoints/ensemble/v2v6dino.ens.json --scan
 ```
 
+### Stage 7: the rest of the phone photos (tried, not adopted)
+
+A second download pass, with a downloader that now waits out Wikimedia's rate limits (HTTP 429), added the missing models: iPhone XS Max / 15 Pro Max, Galaxy S24 Ultra, Redmi K40 / 10A, Mi A3 and OnePlus Nord (4,136 phone photos in all; iPhone 12 Pro and Poco X3 Pro still could not be fetched). `configs/stage7.yaml` is stage 6 with this larger set, again fine-tuned from the stage-3 model.
+
+Result, v2 + v7 + DINOv3 against the app (v2 + v6 + DINOv3), balanced level, rules set before the run:
+
+| | App (stage 6) | Stage 7 |
+|---|---|---|
+| Mixed test: real photos flagged / AI caught | 0.50 % / 70.1 % | 0.36 % / 70.2 % |
+| DOCCI real photos flagged | 1.84 % (42) | 1.88 % (43) |
+| ImageNet | 0.25 % | 0.15 % |
+| Reddit reals | 0.84 % | 0.56 % |
+| held-out photos of the newly added phones | 0 of 11 | 0 of 11 |
+
+The rule required DOCCI not to get worse and a clear reason to switch (fewer DOCCI false alarms, or fewer on the new phones); DOCCI was one photo worse and the new phones were already at 0, so the app stays on stage 6. The lower ImageNet / Reddit numbers are a few photos each and were not part of the rule. Lesson: more photos of the same kind (Commons phone photos) no longer move DOCCI.
+
 ### Unattended stage 2
 
 ```bash

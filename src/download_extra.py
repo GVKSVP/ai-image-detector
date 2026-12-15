@@ -290,17 +290,23 @@ FREE_LICENSES = ("cc0", "cc by", "cc-by", "public domain", "pd")
 
 
 def _commons(**params):
+    """One Commons API call. Pauses after each answer and backs off on errors (HTTP 429 "too many requests":
+    at least its retry-after, else 30 s doubling up to 10 min), so a 6-hour run stays within the rate limits."""
     params["format"] = "json"
-    for t in range(6):
+    for t in range(10):
         try:
             r = COMMONS_SESSION.get(COMMONS_API, params=params, timeout=60)
             if r.status_code == 200:
+                time.sleep(API_PAUSE)
                 return r.json()
             wait = int(r.headers.get("retry-after", 0) or 0)
-        except requests.RequestException:
+        except (requests.RequestException, ValueError):
             wait = 0
-        time.sleep(max(wait, 5 * (t + 1)))
+        time.sleep(max(wait, min(30 * 2 ** t, 600)))
     raise RuntimeError("Commons API failed")
+
+
+API_PAUSE = 1.0                                   # seconds after each Commons API call
 
 
 COMMONS_SESSION = requests.Session()
