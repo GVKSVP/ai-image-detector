@@ -207,6 +207,19 @@ Result, v2 + v7 + DINOv3 against the app (v2 + v6 + DINOv3), balanced level, rul
 
 The rule required DOCCI not to get worse and a clear reason to switch (fewer DOCCI false alarms, or fewer on the new phones); DOCCI was one photo worse and the new phones were already at 0, so the app stays on stage 6. The lower ImageNet / Reddit numbers are a few photos each and were not part of the rule. Lesson: more photos of the same kind (Commons phone photos) no longer move DOCCI.
 
+### Check: AI images posted by many people (Wikimedia Commons)
+
+Before planning another round on AI images "in the wild" (Reddit fakes are caught 63.6 % of the time at balanced), the app was run on 213 AI-tagged files from Commons' "AI-generated images by software" and "including prompts" categories (at most 4 per uploader, ≤ 1920 px, never trained on). Rule set before the run: below 75 % caught at balanced → train on them.
+
+| Files (labelled by eye, without seeing the verdicts) | n | AI / Uncertain / Real at balanced |
+|---|---|---|
+| clearly made by an image generator | 132 | **84.8 %** / 7.6 % / 7.6 % (sensitive: 91.7 % AI) |
+| unclear (logos, posters, old photos possibly AI-restored) | 44 | 56.8 % / 11.4 % / 31.8 % |
+| not generator pixels (charts from AI-written code, screenshots of AI tools, diagrams, AI-colorized postcards) | 37 | 35.1 % / 10.8 % / 54.1 % |
+| all files | 213 | 70.4 % / 8.9 % / 20.7 % |
+
+So generated images are caught above the line (lower end of the 95 % range ≈ 79 %), and no new training round was started. Two honest notes: "AI-generated" on Commons also covers content an AI only helped to make (code-drawn charts, AI-restored photos); the detector looks for generator pixels, so it mostly calls those real. And the labels are one person's judgment.
+
 ### Unattended stage 2
 
 ```bash
