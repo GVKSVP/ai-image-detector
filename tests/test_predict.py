@@ -22,7 +22,9 @@ BAND = [0.4, 0.6]
 
 def calib(identity):
     sec = {"binary_temperature": 1.3, "generator_temperature": 0.9, "threshold": 0.5, "uncertain_band": BAND}
-    return {**identity_keys(identity), **sec, "scan": {**sec, "views": SCAN_VIEWS}}
+    modes = {"cautious": {"threshold": 0.8, "uncertain_band": [0.6, 0.8]},
+             "sensitive": {"threshold": 0.2, "uncertain_band": [0.1, 0.2]}}
+    return {**identity_keys(identity), **sec, "scan": {**sec, "views": SCAN_VIEWS, "modes": modes}}
 
 
 def identity_keys(identity):
@@ -75,6 +77,17 @@ class TestPredict(unittest.TestCase):
             Image.open(io.BytesIO(base64.b64decode(full[k]))).verify()
         quick = self.p.predict(self.raw, explain=False)
         self.assertFalse(any(k in quick for k in ("gradcam_jpeg", "ai_map_jpeg", "spectrum_jpeg", "stability")))
+
+    def test_every_alert_level_from_one_pass(self):
+        # the website draws all three levels on one gauge from a single result
+        one = self.p.predict(self.raw, explain=False)
+        self.assertEqual(set(one["cutoffs"]), {"cautious", "balanced", "sensitive"})
+        self.assertEqual(one["cutoffs"]["cautious"], {"threshold": 0.8, "uncertain_band": [0.6, 0.8]})
+        self.assertEqual(one["cutoffs"]["balanced"], {"threshold": 0.5, "uncertain_band": BAND})
+        for m in ("cautious", "balanced", "sensitive"):
+            r = self.p.predict(self.raw, explain=False, mode=m)
+            self.assertEqual(r["verdict"], one["verdict_by_mode"][m], m)
+            self.assertEqual(r["verdict_by_mode"], one["verdict_by_mode"], m)
 
 
 if __name__ == "__main__":

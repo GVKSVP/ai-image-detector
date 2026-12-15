@@ -554,6 +554,7 @@ class Predictor:
             calib = {**calib, "binary_temperature": 1.0, "uncertain_band": self.expert_fit["uncertain_band"],
                      "modes": self.expert_fit.get("modes")}
             lb_main, lb = lb, fused  # the combination is already calibrated (logistic regression)
+        base = calib
         calib, mode = with_mode(calib, mode)
         p_raw, p, gens = self._scores(lb, lg, calib)
         if use_expert:
@@ -561,6 +562,14 @@ class Predictor:
         times["model"] = _ms(t)
         (meta, facts), times["metadata"] = meta_job.result()
         out = self._verdict(p_raw[0], p[0], gens[0], meta, facts, calib)
+        # every alert level's cut-offs and verdict from this same pass (the website shows them on one gauge);
+        # the scores don't depend on the level, only the cut-offs do
+        out["cutoffs"], out["verdict_by_mode"] = {}, {}
+        for m in MODES:
+            cm = with_mode(base, m)[0] or {}
+            out["cutoffs"][m] = {"threshold": cm.get("threshold", 0.5), "uncertain_band": cm.get("uncertain_band")}
+            out["verdict_by_mode"][m] = (out["verdict"] if cm is calib
+                                         else self._verdict(p_raw[0], p[0], gens[0], meta, facts, cm)["verdict"])
         self._custom(out, feats[0])
         self._mode(out, mode, calib)
         out["model"]["scan"] = scan
