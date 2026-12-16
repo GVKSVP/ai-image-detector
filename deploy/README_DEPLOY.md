@@ -25,6 +25,7 @@ which is where training saves the model (`checkpoints/best.pt` is the older stag
   run the command in the container or set `C2PA_TRUST_DIR` to a mounted folder with the two `.pem` files.
 - `MODEL_URL` / `CALIB_URL` fetch only `best.pt` and `best.calib.json`; mount the folder for the other files,
   or fetch several with `MODEL_BASE_URL` + `MODEL_FILES` (next item).
+- **No `checkpoints/` folder yet?** `python -m src.weights get` in the repo downloads the trained ensemble into it; then mount it.
 - **Ensemble** (stage 2 + stage 6 + DINOv3 averaged, the default when running from the repo, see the main README): set
   `CHECKPOINT=/app/checkpoints/ensemble/v2v6dino.ens.json`. With a mounted `checkpoints/` folder that is all. Without
   one, upload the files to a model repo in the same layout as `checkpoints/` and set

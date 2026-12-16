@@ -19,6 +19,13 @@ if (Test-Url "${site}health") {
     Start-Process $site
     exit 0
 }
+# a fresh copy of the project has no trained model yet: download it once (about 500 MB, checked by SHA-256)
+& $py -m src.weights get --if-none
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "No trained model to run. See 'Get the trained model' in README.md." -ForegroundColor Red
+    Read-Host "Press Enter to close"
+    exit 1
+}
 Write-Host "Loading the models (about 15-30 seconds); the website opens by itself when they are ready."
 Write-Host "Website: $site   (keep this window open; close it to stop)" -ForegroundColor Green
 Write-Host ""

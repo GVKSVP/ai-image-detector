@@ -1,0 +1,53 @@
+{
+  "base_url": "https://github.com/GVKSVP/ai-image-detector/releases/download/v1.0",
+  "files": [
+    {
+      "path": "checkpoints/ensemble/v2v6dino.ens.json",
+      "asset": "ensemble-v2v6dino.ens.json",
+      "size": 97,
+      "sha256": "9baaca27c875ce94050a05feedd00a533fa237b6524f09c3bb7fe458e401bb0d"
+    },
+    {
+      "path": "checkpoints/ensemble/v2v6dino.ens.calib.json",
+      "asset": "ensemble-v2v6dino.ens.calib.json",
+      "size": 18132,
+      "sha256": "fdc59ccbe797edf95b2bcf3478dd71320d82c13dfcd6d8f6dfe778eec665d3d2"
+    },
+    {
+      "path": "checkpoints/ensemble/v2v6dino.ens.refs.npz",
+      "asset": "ensemble-v2v6dino.ens.refs.npz",
+      "size": 1744706,
+      "sha256": "fefe012931c302e495f995f8491092033fd33eeb7a60cc0e89beff60c12870fc"
+    },
+    {
+      "path": "checkpoints/v2/best.pt",
+      "asset": "v2-best.pt",
+      "size": 171660553,
+      "sha256": "f19ea454bad8e273b671bdb61d01135ba87630da70a7a0ca0b015020c6526eee"
+    },
+    {
+      "path": "checkpoints/v6/best.pt",
+      "asset": "v6-best.pt",
+      "size": 171660553,
+      "sha256": "b8a5775b46a16d72feeda25e21eea48c4d9c8036f65c26bfdc8dfdeb5bc418bd"
+    },
+    {
+      "path": "checkpoints/dinov3/best.pt",
+      "asset": "dinov3-best.pt",
+      "size": 171348643,
+      "sha256": "978238d44f86830f751d6fe2dfb50970ebb0a4221ca405f1688d17458101d9e1"
+    },
+    {
+      "path": "checkpoints/DINOv3-LICENSE.md",
+      "asset": "DINOv3-LICENSE.md",
+      "size": 7503,
+      "sha256": "25d122eb8f5b880fd23c736fb6ea8018ee45c12237e00b8a86d14c653904999e"
+    },
+    {
+      "path": "checkpoints/WEIGHTS-NOTICE.md",
+      "asset": "WEIGHTS-NOTICE.md",
+      "size": 776,
+      "sha256": "11a435e0358ca9d57c9f54b40dcdb91bbab35929b8209a0ba8b9384c5030ef76"
+    }
+  ]
+}

@@ -25,7 +25,7 @@ It is trained to keep working on images that were **JPEG- or WebP-compressed, re
 
 **Stack:** Python 3.13 · PyTorch · timm (CLIP ViT-B/16) · OpenCV · pytorch-grad-cam · FastAPI · Streamlit
 
-> **No trained weights are included.** A checkpoint is 343 MB, over GitHub's 100 MB file limit. The steps below download the data and train the model.
+> **Just want to use it?** Do the setup (section 1), run `python -m src.weights get` to download the trained model (about 500 MB), then start the app (section 5). Sections 2 to 4 are only for training your own.
 
 ## 1. Setup
 
@@ -37,6 +37,18 @@ pip install -r requirements.txt
 ```
 
 RTX 50-series GPUs need the CUDA 12.8 PyTorch build shown above. Developed on Windows 11 with Python 3.13, PyTorch 2.11 and an 8 GB RTX 5060 Laptop GPU. Run every command from the repository root.
+
+### Get the trained model
+
+```bash
+python -m src.weights get
+```
+
+It downloads the app's model (stage 2 + stage 6 + DINOv3, with its calibration) from this repository's [GitHub release](https://github.com/GVKSVP/ai-image-detector/releases) into `checkpoints/`. Every file is checked against the size and SHA-256 in `weights.json`, and files you already have are never overwritten. `start_app.bat` does this by itself when there is no model yet.
+
+**The weights are for research and education only, not for commercial use**, because some of the training data is (see "Licenses" in section 2). The DINOv3 member is distributed under Meta's [DINOv3 License](deploy/weights/DINOv3-LICENSE.md).
+
+To prepare the upload files for a new release, run `python -m src.weights pack`. It writes them to `checkpoints/release/` as fp16 (half the size) and lists them in `weights.json`.
 
 ## 2. Get the data
 
@@ -502,6 +514,7 @@ src/benchmark.py        latency of each step
 src/provenance.py       file metadata: EXIF, XMP / IPTC source type, PNG generation parameters, C2PA verification
 src/fingerprints.py     teach a new generator from example images (fingerprint bank)
 src/video.py            video: frame sampling, combining frame scores
+src/weights.py          download the trained model from the GitHub release; pack a new one (file list: weights.json)
 src/check_folder.py     check every image in a folder and summarize (python -m src.check_folder <folder>)
 src/expert.py           second expert: native-resolution noise model and its combination with the main model
 api/main.py             FastAPI backend (also serves the website at /)
